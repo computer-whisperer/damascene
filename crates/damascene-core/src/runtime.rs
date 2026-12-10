@@ -1897,38 +1897,57 @@ impl RunnerCore {
         self.ui_state.resize_band_at_inflated(x, y, slop)
     }
 
-    /// Whether an edge-resize band may capture a press at `(x, y)` —
-    /// the covered-scrollbar guard adapted to bands: when an overlay
-    /// (dialog, popover) covers the seam, the hit-test target at the
-    /// press point is outside the band's parent container, and the
-    /// band must not steal the press from it. A band straddles two
-    /// sibling panes, so the guard checks containment in the shared
-    /// parent rather than in the resizable pane itself.
+    /// Whether a press at `(x, y)` is `owner_id`'s to take ahead of the
+    /// ordinary hit test — a scroll's thumb, a pane's resize band —
+    /// because nothing is over it there. Two things can be:
+    ///
+    /// - The hit target. One inside the owner is the owner's own
+    ///   content. One the owner is inside is an element drawn around
+    ///   it, and what contains the owner is not covering it:
+    ///   `text_area` puts its key on the element around its scroll
+    ///   (issue #168). Any other target is taken to be over the owner —
+    ///   a scrim, a sibling overlay — and the press is that element's.
+    /// - A `block_pointer` layer in front of the owner: the panel of a
+    ///   dialog, sheet or popover. Its blank area is no hit target at
+    ///   all, so the first test alone lets the press through it.
+    ///
+    /// "Any other target" is wider than "over": a keyed element
+    /// *behind* an unkeyed owner is the hit target too, and the owner
+    /// yields to it. Telling the two apart takes paint order, which
+    /// this does not consult.
+    fn press_reaches(&self, tree: &El, owner_id: &str, x: f32, y: f32) -> bool {
+        hit_test::hit_test_target(tree, &self.ui_state, (x, y)).is_none_or(|target| {
+            target_id_in_subtree(owner_id, &target.node_id)
+                || target_id_in_subtree(&target.node_id, owner_id)
+        }) && !hit_test::occluded_by_overlay(tree, (x, y), owner_id)
+    }
+
+    /// Whether an edge-resize band may capture a press at `(x, y)`: not
+    /// when an overlay (dialog, popover) covers the seam. A band
+    /// straddles two sibling panes, so what must be reached is the
+    /// parent they share rather than the resizable pane itself.
     fn resize_band_can_capture(
         &self,
         band: &crate::state::resize::ResizeBand,
         x: f32,
         y: f32,
     ) -> bool {
-        let Some(tree) = self.last_tree.as_ref() else {
-            return false;
-        };
-        hit_test::hit_test_target(tree, &self.ui_state, (x, y))
-            .is_none_or(|target| target_id_in_subtree(&band.container_id, &target.node_id))
+        self.last_tree
+            .as_ref()
+            .is_some_and(|tree| self.press_reaches(tree, &band.container_id, x, y))
     }
 
+    /// Whether a scroll's thumb or track may capture a press at
+    /// `(x, y)`: not when something covers the scroll there, and not
+    /// when a clip keeps the point from being the scroll's at all.
     fn scrollbar_can_capture(&self, scroll_id: &str, x: f32, y: f32) -> bool {
         let Some(tree) = self.last_tree.as_ref() else {
             return false;
         };
-        let target_allows_capture = hit_test::hit_test_target(tree, &self.ui_state, (x, y))
-            .is_none_or(|target| target_id_in_subtree(scroll_id, &target.node_id));
-        if !target_allows_capture {
-            return false;
-        }
-        hit_test::scroll_targets_at(tree, (x, y))
-            .iter()
-            .any(|id| id == scroll_id)
+        self.press_reaches(tree, scroll_id, x, y)
+            && hit_test::scroll_targets_at(tree, (x, y))
+                .iter()
+                .any(|id| id == scroll_id)
     }
 
     /// Try to promote the touch gesture to a two-finger pinch after a
@@ -9522,6 +9541,68 @@ mod tests {
         );
     }
 
+    /// Issue #168: `text_area` keys the element *around* its scroll, so
+    /// the hit target under the thumb is an ancestor of the scroll, not
+    /// something inside it. The capture guard read any target outside
+    /// the scroll's subtree as an overlay covering it: the press went to
+    /// the app as a `PointerDown` on the text area, and dragging the
+    /// thumb selected text.
+    #[test]
+    fn a_thumb_is_grabbed_through_the_keyed_element_around_its_scroll() {
+        use crate::tree::*;
+
+        let value: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let selection = crate::selection::Selection::default();
+        let mut core = RunnerCore::new();
+        // Two frames: the thumb is placed from the metrics the first
+        // one measured.
+        for _ in 0..2 {
+            let mut tree =
+                crate::column([
+                    crate::widgets::text_area::text_area("ta", &value, &selection)
+                        .height(Size::Fixed(200.0)),
+                ])
+                .padding(20.0);
+            let mut t = PrepareTimings::default();
+            core.prepare_layout(
+                &mut tree,
+                Rect::new(0.0, 0.0, 400.0, 400.0),
+                1.0,
+                &mut t,
+                RunnerCore::no_time_shaders,
+            );
+            core.snapshot(&tree, &mut t);
+        }
+        let (scroll_id, thumb) = core
+            .ui_state
+            .scroll
+            .thumb_rects
+            .iter()
+            .map(|(id, thumb)| (id.to_string(), *thumb))
+            .next()
+            .expect("the text area's scroll should have a thumb");
+        let (x, y) = (thumb.x + thumb.w * 0.5, thumb.y + thumb.h * 0.5);
+
+        let down = core.pointer_down(Pointer::mouse(x, y, PointerButton::Primary));
+        assert!(
+            down.is_empty(),
+            "the thumb press must not reach the text area: {down:?}"
+        );
+        assert_eq!(
+            core.ui_state
+                .scroll
+                .thumb_drag
+                .as_ref()
+                .map(|drag| drag.scroll_id.as_str()),
+            Some(scroll_id.as_str()),
+            "the press takes the thumb"
+        );
+        core.pointer_moved(Pointer::mouse(x, y + 60.0, PointerButton::Primary));
+        core.pointer_up(Pointer::mouse(x, y + 60.0, PointerButton::Primary));
+        let offset = core.ui_state.scroll_offset(&scroll_id);
+        assert!(offset > 0.0, "dragging the thumb scrolls: offset {offset}");
+    }
+
     /// Same fixture as `lay_out_scroll_tree` but doesn't build a
     /// fresh `RunnerCore` — useful when tests want to re-layout
     /// against an existing core to refresh thumb rects after a
@@ -9581,6 +9662,64 @@ mod tests {
         let mut t = PrepareTimings::default();
         core.snapshot(&tree, &mut t);
         core
+    }
+
+    /// A dialog's panel is `block_pointer` and unkeyed: a press on its
+    /// blank area is no hit target at all. The band guard asked only
+    /// what the hit target was, found none, and let a splitter under
+    /// the panel be dragged through it. (A thumb was already safe:
+    /// scroll routing stops at a `block_pointer` layer.)
+    #[test]
+    fn resize_band_press_does_not_bypass_block_pointer_layer() {
+        use crate::tree::*;
+        let mut core =
+            lay_out_resizable_tree(Some(El::new(Kind::Group).fill_size().block_pointer()));
+        let events = core.pointer_down(Pointer::mouse(200.0, 150.0, PointerButton::Primary));
+        assert!(events.is_empty(), "the layer swallows the press");
+        assert!(
+            core.ui_state.resize.drag.is_none(),
+            "a covered band must not capture the drag"
+        );
+    }
+
+    /// The band's half of issue #168. With a key on an element around
+    /// the two panes, the hit target on the far side of the seam — over
+    /// the unkeyed neighbour — is that element, an ancestor of the
+    /// panes' parent. The guard read it as an overlay, and the band
+    /// could be grabbed from the resizable pane's side only.
+    #[test]
+    fn a_band_is_grabbed_through_the_keyed_element_around_its_panes() {
+        use crate::tree::*;
+        let panes = crate::tree::row([
+            column(Vec::<El>::new())
+                .key("nav")
+                .user_resizable()
+                .width(Size::Fixed(200.0))
+                .min_width(120.0)
+                .max_width(420.0),
+            column(Vec::<El>::new()).width(Size::Fill(1.0)),
+        ])
+        .height(Size::Fill(1.0));
+        let mut tree = column([panes]).key("shell").fill_size();
+        let mut core = RunnerCore::new();
+        crate::layout::layout(
+            &mut tree,
+            &mut core.ui_state,
+            Rect::new(0.0, 0.0, 800.0, 400.0),
+        );
+        let mut t = PrepareTimings::default();
+        core.snapshot(&tree, &mut t);
+
+        // The seam is at x=200; 202 is past it, over the neighbour.
+        let events = core.pointer_down(Pointer::mouse(202.0, 150.0, PointerButton::Primary));
+        assert!(
+            events.is_empty(),
+            "the band press must not reach the element around the panes: {events:?}"
+        );
+        assert!(
+            core.ui_state.resize.drag.is_some(),
+            "the press takes the band"
+        );
     }
 
     #[test]
