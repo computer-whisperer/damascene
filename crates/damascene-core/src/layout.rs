@@ -467,11 +467,9 @@ pub fn layout_post_assign(root: &mut El, ui_state: &mut UiState, viewport: Rect)
         // pan/zoom lives in `viewport.views` (LRU), not here.
         ui_state.viewport.metrics.clear();
         // One fused pre-walk (traversal count dominates on large
-        // trees): rewrite `.user_resizable()` panes' user-dragged
-        // sizes to ordinary `Fixed`, and resolve `Size::Ch(n)`
-        // (the CSS `ch` unit) to `Fixed(n · digit-advance)`
-        // against each node's own font — so every downstream
-        // sizing path sees plain `Fixed` values.
+        // trees): user-dragged pane sizes, `Size::Ch(n)` and a
+        // table's `Hug` columns all become ordinary `Fixed`, so
+        // the sizing pass sees plain values.
         apply_size_rewrites(root, ui_state, None);
     }
     {
@@ -512,14 +510,24 @@ fn resize_clamp(child: &El, axis: Axis) -> (f32, f32) {
     (min, max.unwrap_or(f32::INFINITY).max(min))
 }
 
-/// Pre-pass for `.user_resizable()` panes (issue #106): where the user
-/// has dragged a size, rewrite the pane's declared main-axis size to
-/// `Fixed(override)` — clamped to the pane's min/max — before the
-/// layout walk. The declared size remains the default until the first
-/// drag writes an override.
-/// Fused pre-layout size rewrites — resize overrides + `ch` units in
-/// one traversal. `parent_axis` is `None` at the root (the root pane
-/// is never user-resized; only children along a parent's axis are).
+/// The pre-layout size rewrites, fused into one traversal. Each turns
+/// a declared size the sizing pass cannot resolve node by node into a
+/// plain `Fixed`:
+///
+/// - a `.user_resizable()` pane (issue #106) the user has dragged takes
+///   the dragged size along its parent's axis, clamped to the pane's
+///   min/max. The declared size stays the default until the first drag
+///   writes an override. `parent_axis` is `None` at the root, which is
+///   never user-resized;
+/// - `Size::Ch(n)`, the CSS `ch` unit, becomes `n` digit advances of
+///   the node's own font;
+/// - a table's cells written `Size::Hug` take their column's width
+///   (see [`resolve_hug_columns`]) — on the way back up, once
+///   everything inside the cells has been rewritten and can be
+///   measured.
+///
+/// Rows a virtual list builds while it is placed never pass through
+/// here; the sizing pass resolves their `Ch` itself.
 fn apply_size_rewrites(node: &mut El, ui_state: &UiState, parent_axis: Option<Axis>) {
     if node.user_resizable
         && let Some(axis) = parent_axis
@@ -545,6 +553,99 @@ fn apply_size_rewrites(node: &mut El, ui_state: &UiState, parent_axis: Option<Ax
     for child in &mut node.children {
         apply_size_rewrites(child, ui_state, Some(axis));
     }
+    if is_table(node) {
+        resolve_hug_columns(node);
+    }
+}
+
+/// Whether `node` is the root of a [`table`](crate::widgets::table::table)
+/// or a [`data_table`](crate::widgets::data_table::data_table) — the
+/// two elements whose rows share columns, as `display: table` marks
+/// them in CSS.
+fn is_table(node: &El) -> bool {
+    matches!(node.kind, Kind::Custom("table" | "data_table"))
+}
+
+/// Size a table's content-sized columns (issue #169): every cell
+/// written `Size::Hug` at one position across the table's rows becomes
+/// `Fixed` at the widest of them, the header's included — CSS
+/// `table-layout: auto` for the columns that ask for it.
+///
+/// Rows are laid out one at a time, each its own flex row, so nothing
+/// downstream can make cell `i` of one row as wide as cell `i` of
+/// another; a `Hug` cell left alone is as wide as its own content and
+/// the columns after it start somewhere different on every row.
+/// Measuring here is exact rather than an estimate: the theme's
+/// metrics pass has already put its padding on the cells, and nothing
+/// changes them between this and the sizing pass.
+///
+/// Only a *written* `Hug` takes part ([`El::explicit_width`]). A cell
+/// written `Fill` or `Fixed` keeps its width and lends the column none
+/// — which is what leaves a row of one cell across the whole table (a
+/// group band, a detail panel) out of column 0 — and so does a row
+/// child whose width was never set, though it is content-sized too: a
+/// table that never asked for a hug column is laid out as it was.
+///
+/// A virtual table is left untouched. Its rows are built while the
+/// list is placed, after this pass, so the widest cell is not here to
+/// find; sizing the column to the header alone would only be a
+/// different wrong width. For the same reason a table inside a virtual
+/// list's row is never reached.
+fn resolve_hug_columns(table: &mut El) {
+    let hugs = |cell: &El| cell.explicit_width && cell.width == Size::Hug;
+    let mut rows = Vec::new();
+    if !collect_table_rows(&mut table.children, &mut rows) {
+        return;
+    }
+    let mut columns: Vec<f32> = Vec::new();
+    for row in &rows {
+        for (i, cell) in row.children.iter().enumerate() {
+            if hugs(cell) {
+                if columns.len() <= i {
+                    columns.resize(i + 1, 0.0);
+                }
+                columns[i] = columns[i].max(intrinsic(cell).0);
+            }
+        }
+    }
+    for row in rows {
+        for (cell, &width) in row.children.iter_mut().zip(&columns) {
+            if hugs(cell) {
+                cell.width = Size::Fixed(width);
+            }
+        }
+    }
+}
+
+/// Collect a table's rows into `rows`, through whatever sections and
+/// scroll wrap them. A row is what
+/// [`table_row`](crate::widgets::table::table_row) built — it carries
+/// the table metrics role, which survives an app relabelling the row
+/// for assistive technology (`Role::Option` in a listbox) — or any
+/// node labelled [`Role::Row`]. A row is not descended into and neither
+/// is a table nested among the sections, so a table inside a cell
+/// keeps its rows to itself. Returns `false` if part of the table is a
+/// virtual list, whose rows are not built yet.
+///
+/// [`Role::Row`]: crate::a11y::Role::Row
+fn collect_table_rows<'a>(nodes: &'a mut [El], rows: &mut Vec<&'a mut El>) -> bool {
+    use crate::metrics::MetricsRole;
+    for node in nodes {
+        if node.virtual_items.is_some() {
+            return false;
+        }
+        let is_row = matches!(
+            node.metrics_role,
+            Some(MetricsRole::TableRow | MetricsRole::TableHeader)
+        ) || node.a11y.as_deref().and_then(|a11y| a11y.role)
+            == Some(crate::a11y::Role::Row);
+        if is_row {
+            rows.push(node);
+        } else if !is_table(node) && !collect_table_rows(&mut node.children, rows) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The node's `0`-digit advance in its own resolved font — the CSS `ch`

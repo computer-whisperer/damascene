@@ -225,6 +225,10 @@ pub struct DataColumn {
 impl DataColumn {
     /// A column with explicit [`TableColumn`] geometry — the escape
     /// hatch for a `Size` the shorthands below do not name.
+    /// `TableColumn::new(Size::Hug)` is a column as wide as its widest
+    /// cell, header and footer included — in a [`data_table`], not a
+    /// [`data_table_virtual`], whose rows are not there to measure
+    /// (see [`TableColumn`]'s "Content-sized columns").
     pub fn new(header: impl Into<String>, column: TableColumn) -> Self {
         Self {
             column,
@@ -894,6 +898,11 @@ where
 ///
 /// Arrow-key navigation covers the realized window only; see the module
 /// docs.
+///
+/// Columns need widths that do not depend on the rows: `fixed`, `ch`
+/// or `fill`. A `Size::Hug` column is sized to its widest cell by
+/// measuring every row, and a virtual table has only a screenful — each
+/// realized row would hug its own cell.
 #[track_caller]
 pub fn data_table_virtual<K, F>(
     key: impl Into<String>,
@@ -1136,6 +1145,77 @@ mod tests {
                 assert_eq!(row.children[i].width, col.column.width, "row {r} cell {i}");
             }
         }
+    }
+
+    /// Issue #169, the `data_table` half: a `Size::Hug` column is one
+    /// width across the sticky header, every body row inside the
+    /// scroll, and the footer. A group band stays a band.
+    #[test]
+    fn a_hug_column_lines_up_across_header_body_and_footer() {
+        let cols = vec![
+            DataColumn::new("Ref", TableColumn::new(Size::Hug)).sortable(),
+            DataColumn::fill("Value", 1.0),
+        ];
+        let mut rows = vec![data_group_row("Passives — a band wider than the column")];
+        rows.extend(
+            ["R1", "a much longer reference", "C7"]
+                .map(|id| data_row("parts", id, &cols, [text(id), text("10k")])),
+        );
+        let mut table = data_table_with(
+            "parts",
+            &cols,
+            DataTableOpts::default().footer(data_footer_row(&cols, [text("3"), text("total")])),
+            rows,
+        );
+        let bundle = crate::bundle::artifact::render_bundle_themed(
+            &mut table,
+            Rect::new(0.0, 0.0, 720.0, 400.0),
+            &Theme::default(),
+        );
+        assert!(bundle.lint.findings.is_empty(), "{}", bundle.lint.text());
+
+        let header = &table.children[0].children[0];
+        let body = &table.children[1].children[0];
+        let footer = &table.children[2].children[0];
+        let widest = body.children[2].children[0].computed_rect.w;
+        let second_column = body.children[2].children[1].computed_rect.x;
+        for row in [header, &body.children[1], &body.children[3], footer] {
+            assert_eq!(row.children[0].computed_rect.w, widest);
+            assert_eq!(row.children[1].computed_rect.x, second_column);
+        }
+        let band = &body.children[0];
+        assert_eq!(band.children[0].computed_rect.w, band.computed_rect.w);
+    }
+
+    /// A virtual table builds its rows while it is being placed, after
+    /// columns are sized, so there is no widest cell to find. Its
+    /// `Hug` cells are left as they were rather than sized to the
+    /// header alone.
+    #[test]
+    fn a_virtual_tables_hug_column_is_left_to_each_row() {
+        let cols = vec![
+            DataColumn::new("Ref", TableColumn::new(Size::Hug)),
+            DataColumn::fill("Value", 1.0),
+        ];
+        let build_cols = cols.clone();
+        let mut table = data_table_virtual(
+            "signals",
+            &cols,
+            100,
+            |i| format!("signals:row:{i}"),
+            move |i| {
+                data_row(
+                    "signals",
+                    i,
+                    &build_cols,
+                    [text(format!("net{i}")), text("10k")],
+                )
+            },
+        );
+        let mut state = UiState::new();
+        layout(&mut table, &mut state, Rect::new(0.0, 0.0, 720.0, 400.0));
+        let header = &table.children[0].children[0];
+        assert_eq!(header.children[0].width, Size::Hug);
     }
 
     // ---- sticky anatomy ----------------------------------------------
