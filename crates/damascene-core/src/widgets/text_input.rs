@@ -455,8 +455,17 @@ fn build_text_input(value: &str, view: Option<TextSelection>, opts: TextInputOpt
                 .unwrap_or(tokens::TEXT_SM.line_height);
             let geometry = single_line_geometry(&measure_text, tabular, font_size);
             let head_px = geometry.prefix_width(head_display);
-            let lo_px = geometry.prefix_width(lo_display);
-            let hi_px = geometry.prefix_width(hi_display);
+            // The selection's ends are the caret itself unless there is
+            // a selection: one measure, not three.
+            let end_px = |byte: usize| {
+                if byte == head_display {
+                    head_px
+                } else {
+                    geometry.prefix_width(byte)
+                }
+            };
+            let lo_px = end_px(lo_display);
+            let hi_px = end_px(hi_display);
             // Sticky-right: when the caret would land past the
             // right edge, slide content left so the caret sits at
             // the right edge of the visible area. Otherwise leave
