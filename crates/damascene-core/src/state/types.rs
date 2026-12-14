@@ -69,30 +69,153 @@ pub enum EnvelopeKind {
     SubtreeFocus,
 }
 
+impl EnvelopeKind {
+    /// How many kinds there are: the length of a node's envelope row.
+    pub(crate) const COUNT: usize = 6;
+    /// Every kind, in [`Self::index`] order.
+    pub(crate) const ALL: [EnvelopeKind; Self::COUNT] = [
+        EnvelopeKind::Hover,
+        EnvelopeKind::Press,
+        EnvelopeKind::FocusRing,
+        EnvelopeKind::SubtreeHover,
+        EnvelopeKind::SubtreePress,
+        EnvelopeKind::SubtreeFocus,
+    ];
+
+    /// This kind's slot in a node's envelope row.
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One tracked prop of a node: its animation, and the tick that last
+/// stepped it.
+#[derive(Debug)]
+pub(crate) struct AnimationTrack {
+    /// Which prop this animates.
+    pub(crate) prop: AnimProp,
+    /// The [`AnimationState::tick`] that last retargeted and stepped
+    /// this track. A track the current tick did not reach stopped
+    /// applying to its node (the node lost its key, its `.animate()`,
+    /// its fill…) and is dropped.
+    pub(crate) seen: u64,
+    /// The animation itself.
+    pub(crate) anim: Animation,
+}
+
+/// Everything the animation tick keeps for one node: its prop tracks
+/// and its state-envelope amounts, under one map entry so the tick
+/// finds them with a single lookup per node per frame.
+#[derive(Debug, Default)]
+pub(crate) struct NodeAnimations {
+    /// The [`AnimationState::tick`] that last visited this node. A
+    /// record the current tick did not reach belongs to a node that
+    /// left the tree and is dropped — this stamp is the whole of the
+    /// tick's garbage collection, in place of a per-frame set of
+    /// every visited `(node, prop)`.
+    pub(crate) seen: u64,
+    /// The node's tracked props. A handful at most (three state
+    /// envelopes, three subtree envelopes, the app props), so a linear
+    /// scan beats hashing.
+    pub(crate) tracks: Vec<AnimationTrack>,
+    /// State-envelope amounts (0..1), indexed by
+    /// [`EnvelopeKind::index`]. A kind never written reads `0.0`.
+    pub(crate) envelopes: [f32; EnvelopeKind::COUNT],
+    /// Bit `EnvelopeKind::index` is set once that kind was written —
+    /// what [`AnimationState::envelope_entries`] lists.
+    pub(crate) written: u8,
+}
+
+impl NodeAnimations {
+    /// Record `amount` as this node's `kind` envelope.
+    pub(crate) fn set_envelope(&mut self, kind: EnvelopeKind, amount: f32) {
+        self.envelopes[kind.index()] = amount;
+        self.written |= 1 << kind.index();
+    }
+}
+
 /// Runtime visual animation state: app-authored prop animations plus
 /// library-owned hover/press/focus envelopes and their pacing mode.
 #[derive(Default)]
 pub(crate) struct AnimationState {
-    /// In-flight animations keyed by `(computed_id, prop)`. Created
-    /// lazily as state transitions happen; trimmed by
+    /// Per-node animation records keyed by `computed_id`: the node's
+    /// prop tracks and its state-envelope amounts. Created the first
+    /// frame a node has a prop to track; trimmed by
     /// [`UiState::tick_visual_animations`](super::UiState::tick_visual_animations)
-    /// when their nodes leave the tree.
-    pub(crate) animations: FxHashMap<(std::sync::Arc<str>, AnimProp), Animation>,
-    /// State-envelope amounts (0..1) per (node, kind), written by the
-    /// animation tick. `draw_ops` reads these to modulate the surface
-    /// visuals; missing entries read as `0.0`.
-    pub(crate) envelopes: FxHashMap<(std::sync::Arc<str>, EnvelopeKind), f32>,
+    /// when the node leaves the tree. `draw_ops` reads the envelope
+    /// amounts to modulate the surface visuals; a node with no record
+    /// reads `0.0`.
+    pub(crate) nodes: FxHashMap<std::sync::Arc<str>, NodeAnimations>,
+    /// Counts animation ticks; stamps the records and tracks each tick
+    /// reaches (see [`NodeAnimations::seen`]).
+    pub(crate) tick: u64,
     /// Animation pacing mode. Default is `Live`; headless render
     /// binaries switch to `Settled` so single-frame snapshots reflect
     /// the post-animation visual.
     pub(crate) mode: AnimationMode,
 }
 
+impl AnimationState {
+    /// Eased envelope amount for `(id, kind)`; `0.0` when untracked.
+    pub(crate) fn envelope(&self, id: &str, kind: EnvelopeKind) -> f32 {
+        self.nodes
+            .get(id)
+            .map_or(0.0, |node| node.envelopes[kind.index()])
+    }
+
+    /// All of `id`'s envelope amounts at once, indexed by
+    /// [`EnvelopeKind::index`] — one lookup for a caller that reads
+    /// several kinds of the same node. All `0.0` when untracked.
+    pub(crate) fn envelopes(&self, id: &str) -> [f32; EnvelopeKind::COUNT] {
+        self.nodes
+            .get(id)
+            .map_or([0.0; EnvelopeKind::COUNT], |node| node.envelopes)
+    }
+
+    /// Pin `(id, kind)` to `amount` outside the tick. Like any record,
+    /// it lasts until a tick that does not reach `id`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_envelope(
+        &mut self,
+        id: &std::sync::Arc<str>,
+        kind: EnvelopeKind,
+        amount: f32,
+    ) {
+        let tick = self.tick;
+        let node = self
+            .nodes
+            .entry(id.clone())
+            .or_insert_with(|| NodeAnimations {
+                seen: tick,
+                ..NodeAnimations::default()
+            });
+        node.set_envelope(kind, amount);
+    }
+
+    /// Every tracked `(node, prop)` animation.
+    pub(crate) fn animations(&self) -> impl Iterator<Item = &Animation> {
+        self.nodes
+            .values()
+            .flat_map(|node| node.tracks.iter().map(|track| &track.anim))
+    }
+
+    /// Every written `(node, kind)` envelope amount.
+    pub(crate) fn envelope_entries(
+        &self,
+    ) -> impl Iterator<Item = (&std::sync::Arc<str>, EnvelopeKind, f32)> {
+        self.nodes.iter().flat_map(|(id, node)| {
+            EnvelopeKind::ALL
+                .into_iter()
+                .filter(|kind| node.written & (1 << kind.index()) != 0)
+                .map(move |kind| (id, kind, node.envelopes[kind.index()]))
+        })
+    }
+}
+
 impl Debug for AnimationState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnimationState")
-            .field("animations", &self.animations)
-            .field("envelopes", &self.envelopes)
+            .field("nodes", &self.nodes)
             .field("mode", &self.mode)
             .finish()
     }

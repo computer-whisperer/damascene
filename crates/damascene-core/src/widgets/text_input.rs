@@ -2086,10 +2086,9 @@ mod tests {
         // focus-fade contribution is out of the picture and we can
         // attribute alpha changes purely to the blink.
         let pin_focus = |state: &mut UiState| {
-            state.animation.envelopes.insert(
-                (input_id.clone(), crate::state::EnvelopeKind::FocusRing),
-                1.0,
-            );
+            state
+                .animation
+                .set_envelope(&input_id, crate::state::EnvelopeKind::FocusRing, 1.0);
         };
 
         // t = 0 → grace, on.

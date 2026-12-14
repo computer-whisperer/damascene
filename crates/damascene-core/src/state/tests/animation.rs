@@ -719,11 +719,7 @@ fn animation_entries_gc_when_node_leaves_tree() {
     state.tick_visual_animations(&mut tree_a, Instant::now(), &Palette::default());
     let inc_id_a = find_id(&tree_a, "inc").expect("inc id");
     assert!(
-        state
-            .animation
-            .animations
-            .keys()
-            .any(|(id, _)| **id == *inc_id_a),
+        state.animation.nodes.keys().any(|id| **id == *inc_id_a),
         "expected at least one entry for inc"
     );
 
@@ -734,11 +730,7 @@ fn animation_entries_gc_when_node_leaves_tree() {
     state.apply_to_state();
     state.tick_visual_animations(&mut tree_b, Instant::now(), &Palette::default());
     assert!(
-        !state
-            .animation
-            .animations
-            .keys()
-            .any(|(id, _)| **id == *inc_id_a),
+        !state.animation.nodes.keys().any(|id| **id == *inc_id_a),
         "stale entries for inc were not GC'd"
     );
 }
