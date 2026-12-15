@@ -1128,3 +1128,123 @@ fn focusable_viewport_rings_but_never_hover_lightens() {
         Some(0.0)
     );
 }
+
+fn square(el: El) -> El {
+    el.width(Size::Fixed(40.0)).height(Size::Fixed(40.0))
+}
+
+#[test]
+fn duplicate_ids_keep_each_others_tracks() {
+    // Two siblings under one key share a `computed_id` (an author's bug
+    // layout warns of and tolerates). What each tracks under that id
+    // must outlive the other's visit: the tick drops a track only once
+    // the whole walk has passed without stepping it. Dropped at the end
+    // of the first sibling's visit instead, the second's enter
+    // transition was seeded afresh every frame and never left its
+    // `from` value.
+    let build = || {
+        column([
+            square(El::new(Kind::Group).key("k")),
+            square(El::new(Kind::Group).key("k").fill(crate::tokens::CARD)).enter_zoom(),
+        ])
+    };
+    let mut state = UiState::new();
+    let t0 = Instant::now();
+    let mut last = (0.0, 0.0, true);
+    for frame in 0..=60u64 {
+        let mut tree = build();
+        layout(&mut tree, &mut state, Rect::new(0.0, 0.0, 200.0, 200.0));
+        assert_eq!(
+            tree.children[0].computed_id, tree.children[1].computed_id,
+            "the premise: one id for both",
+        );
+        let redraw = state.tick_visual_animations(
+            &mut tree,
+            t0 + std::time::Duration::from_millis(16 * frame),
+            &Palette::default(),
+        );
+        last = (tree.children[1].opacity, tree.children[1].scale, redraw);
+        if frame == 0 {
+            assert!(last.0 < 0.01, "seeded transparent on mount, got {}", last.0);
+        }
+    }
+    assert!(
+        (last.0 - 1.0).abs() < 1e-3 && (last.1 - 1.0).abs() < 1e-3,
+        "the enter transition ran to its end, got opacity {} scale {}",
+        last.0,
+        last.1,
+    );
+    assert!(!last.2, "and settled");
+}
+
+#[derive(Default, Debug)]
+struct Probe;
+impl WidgetState for Probe {}
+
+#[test]
+fn a_node_with_no_prop_to_track_is_not_live() {
+    // A keyed Scrim or Viewport that is not focusable tracks nothing:
+    // its state envelopes are opted out (#33, #110) and only a
+    // focusable one keeps the focus ring (#144). The tick visits no
+    // prop of it, so its id is not live: widget state under it goes
+    // with the next tick, as for any node the tick does not track.
+    let mut tree = stack([
+        El::new(Kind::Scrim).key("s"),
+        crate::viewport([square(El::new(Kind::Group))])
+            .key("vp")
+            .disabled(),
+        crate::viewport([square(El::new(Kind::Group))]).key("live"),
+    ]);
+    let mut state = UiState::new();
+    layout(&mut tree, &mut state, Rect::new(0.0, 0.0, 200.0, 200.0));
+    let id = |key: &str| find_node(&tree, key).expect(key).computed_id.to_string();
+    let (scrim, disabled, live) = (id("s"), id("vp"), id("live"));
+    for id in [&scrim, &disabled, &live] {
+        state.widget_state_mut::<Probe>(id);
+    }
+    state.tick_visual_animations(&mut tree, Instant::now(), &Palette::default());
+    assert!(state.widget_state::<Probe>(&scrim).is_none());
+    assert!(state.widget_state::<Probe>(&disabled).is_none());
+    assert!(
+        state.widget_state::<Probe>(&live).is_some(),
+        "a focusable viewport tracks its focus ring, so it is live",
+    );
+}
+
+#[test]
+fn envelopes_go_when_a_node_stops_tracking_anything() {
+    // A focusable keyed Scrim under the pointer has a subtree-hover
+    // envelope; rebuilt not focusable it tracks nothing, and what the
+    // tick kept for it is dropped rather than left at its last value.
+    let build = |focusable: bool| {
+        let scrim = El::new(Kind::Scrim)
+            .key("s")
+            .width(Size::Fill(1.0))
+            .height(Size::Fill(1.0));
+        stack([if focusable { scrim.focusable() } else { scrim }])
+    };
+    let mut state = UiState::new();
+    state.set_animation_mode(AnimationMode::Settled);
+    let mut tree = build(true);
+    layout(&mut tree, &mut state, Rect::new(0.0, 0.0, 200.0, 200.0));
+    state.hovered = Some(target(&tree, "s"));
+    state.apply_to_state();
+    state.tick_visual_animations(&mut tree, Instant::now(), &Palette::default());
+    assert_eq!(
+        envelope_for(&tree, &state, "s", EnvelopeKind::SubtreeHover),
+        Some(1.0)
+    );
+
+    let mut tree = build(false);
+    layout(&mut tree, &mut state, Rect::new(0.0, 0.0, 200.0, 200.0));
+    state.tick_visual_animations(&mut tree, Instant::now(), &Palette::default());
+    assert_eq!(
+        envelope_for(&tree, &state, "s", EnvelopeKind::SubtreeHover),
+        Some(0.0)
+    );
+    assert!(
+        state.debug_summary().contains("env=[]"),
+        "{}",
+        state.debug_summary()
+    );
+}

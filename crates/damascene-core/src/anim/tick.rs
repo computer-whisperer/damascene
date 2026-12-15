@@ -151,9 +151,6 @@ pub(crate) struct Tick<'a> {
     pub nodes: &'a mut FxHashMap<std::sync::Arc<str>, NodeAnimations>,
     pub node_states: &'a FxHashMap<std::sync::Arc<str>, InteractionState>,
     pub frame: TickFrame<'a>,
-    /// Records stamped by this tick so far. Fewer than the map holds
-    /// once the walk is done means some belong to nodes that left.
-    pub live: usize,
     /// Set when any track is still in flight.
     pub needs_redraw: bool,
 }
@@ -194,13 +191,17 @@ pub(crate) fn tick_node(node: &mut El, tick: &mut Tick<'_>) {
         // and a focusable `viewport()` is deliberately not a region
         // (see `El::is_interaction_region`).
         let tracks_subtree_envelopes = node.is_interaction_region() || node.hover_alpha.is_some();
+        let chrome = matches!(node.kind, Kind::Scrim | Kind::Viewport);
         // Most nodes track nothing (plain text, layout boxes) and are
-        // passed without touching the map. Each class below has a prop
-        // that always has a target, so a node that gets a record has a
-        // track in it.
+        // passed without touching the map: only a node of a class with
+        // a prop to step is looked up. (A keyed Scrim or Viewport that
+        // is not focusable steps none of the state props below.) Being
+        // looked up does not make a node live — stepping a prop does,
+        // see `process_prop` — so this test only has to let through
+        // every node that will step one.
         if app_timing.is_some()
-            || tracks_state_envelopes
-            || node.focus_within
+            || (tracks_state_envelopes && (!chrome || node.focusable))
+            || (!tracks_state_envelopes && node.focus_within)
             || tracks_subtree_envelopes
         {
             let frame = tick.frame;
@@ -216,10 +217,6 @@ pub(crate) fn tick_node(node: &mut El, tick: &mut Tick<'_>) {
                 InteractionState::default()
             };
             let record = tick.nodes.entry(node.computed_id.clone()).or_default();
-            if record.seen != frame.tick {
-                record.seen = frame.tick;
-                tick.live += 1;
-            }
             let needs_redraw = &mut tick.needs_redraw;
             if let Some(timing) = app_timing {
                 for &prop in APP_PROPS {
@@ -227,7 +224,6 @@ pub(crate) fn tick_node(node: &mut El, tick: &mut Tick<'_>) {
                 }
             }
             if tracks_state_envelopes {
-                let chrome = matches!(node.kind, Kind::Scrim | Kind::Viewport);
                 for &prop in STATE_PROPS {
                     if chrome && !(node.focusable && matches!(prop, AnimProp::FocusRingAlpha)) {
                         continue;
@@ -256,11 +252,6 @@ pub(crate) fn tick_node(node: &mut El, tick: &mut Tick<'_>) {
                     let timing = state_timing_for(prop);
                     process_prop(node, prop, timing, record, state, frame, needs_redraw);
                 }
-            }
-            // GC: a track this tick did not step no longer applies to
-            // the node (it lost its key, its `.animate()`, its fill…).
-            if record.tracks.iter().any(|track| track.seen != frame.tick) {
-                record.tracks.retain(|track| track.seen == frame.tick);
             }
         }
     }
@@ -308,6 +299,13 @@ fn process_prop(
             record.tracks.len() - 1
         }
     };
+    // Stepping a prop is what makes the node, and the track, live for
+    // this tick: the walk's end drops every record and track left
+    // unstamped (`UiState::tick_visual_animations`). Not at the end of
+    // this node's visit — another node may share its id (two siblings
+    // under one key) and step the rest of the record's tracks later in
+    // the walk.
+    record.seen = tick;
     let track = &mut record.tracks[index];
     track.seen = tick;
     let anim = &mut track.anim;

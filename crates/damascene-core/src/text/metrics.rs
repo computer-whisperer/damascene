@@ -989,7 +989,6 @@ fn caret_xy_impl(
         // because zero-width segments are filtered out.
         let xy = buffer
             .cursor_position(&cursor)
-            .map(|(x, y)| (x, y))
             // Phantom line beyond the last visible run (e.g. caret right
             // after a trailing `\n`). Position by line index alone.
             .unwrap_or((0.0, target_line as f32 * line_h));

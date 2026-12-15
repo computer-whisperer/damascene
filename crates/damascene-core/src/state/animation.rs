@@ -73,18 +73,24 @@ impl UiState {
                 pacing,
                 palette,
             },
-            live: 0,
             needs_redraw: false,
         };
         tick_node(root, &mut tick);
-        let (live, mut needs_redraw) = (tick.live, tick.needs_redraw);
-        // GC: drop the records of nodes that left the tree this frame —
-        // those the tick did not stamp. Nothing to look for when every
-        // record was reached.
+        let mut needs_redraw = tick.needs_redraw;
+        // GC, once the whole walk is done: a record no prop of which was
+        // stepped belongs to a node that left the tree (or stopped
+        // tracking anything), and a track not stepped no longer applies
+        // to its node (it lost its key, its `.animate()`, its fill…).
         let stamp = self.animation.tick;
-        if live != self.animation.nodes.len() {
-            self.animation.nodes.retain(|_, node| node.seen == stamp);
-        }
+        self.animation.nodes.retain(|_, node| {
+            if node.seen != stamp {
+                return false;
+            }
+            if node.tracks.iter().any(|track| track.seen != stamp) {
+                node.tracks.retain(|track| track.seen == stamp);
+            }
+            true
+        });
         // Widget state lives as long as its node is one the tick
         // tracks: the records left are exactly those ids.
         if !self.widget_states.entries.is_empty() {

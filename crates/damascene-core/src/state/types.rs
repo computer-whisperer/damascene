@@ -108,11 +108,12 @@ pub(crate) struct AnimationTrack {
 /// finds them with a single lookup per node per frame.
 #[derive(Debug, Default)]
 pub(crate) struct NodeAnimations {
-    /// The [`AnimationState::tick`] that last visited this node. A
-    /// record the current tick did not reach belongs to a node that
-    /// left the tree and is dropped — this stamp is the whole of the
-    /// tick's garbage collection, in place of a per-frame set of
-    /// every visited `(node, prop)`.
+    /// The [`AnimationState::tick`] that last stepped a prop of this
+    /// node. A record the current tick stepped nothing of belongs to a
+    /// node that left the tree, or that tracks nothing any more, and is
+    /// dropped — this stamp and the tracks' are the whole of the tick's
+    /// garbage collection, in place of a per-frame set of every visited
+    /// `(node, prop)`.
     pub(crate) seen: u64,
     /// The node's tracked props. A handful at most (three state
     /// envelopes, three subtree envelopes, the app props), so a linear
