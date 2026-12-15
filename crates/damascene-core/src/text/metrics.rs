@@ -414,6 +414,98 @@ pub fn layout_text_with_line_height_and_family(
     wrap: TextWrap,
     available_width: Option<f32>,
 ) -> TextLayout {
+    with_cached_layout(
+        text,
+        size,
+        line_height,
+        family,
+        weight,
+        mono,
+        tabular,
+        letter_spacing,
+        wrap,
+        available_width,
+        TextLayout::clone,
+    )
+}
+
+/// The `(width, height)` of
+/// [`layout_text_with_line_height_and_family`]'s layout, read from the
+/// cache in place. Measuring is most of what the layout pass asks of
+/// text, and a [`TextLayout`] owns its lines and their strings: handing
+/// each asker a copy cost two allocations a line to read two floats.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure_text_with_line_height_and_family(
+    text: &str,
+    size: f32,
+    line_height: f32,
+    family: FontFamily,
+    weight: FontWeight,
+    mono: bool,
+    tabular: bool,
+    letter_spacing: f32,
+    wrap: TextWrap,
+    available_width: Option<f32>,
+) -> (f32, f32) {
+    with_cached_layout(
+        text,
+        size,
+        line_height,
+        family,
+        weight,
+        mono,
+        tabular,
+        letter_spacing,
+        wrap,
+        available_width,
+        |layout| (layout.width, layout.height),
+    )
+}
+
+/// The `(width, height)` of [`layout_text_with_family`]'s layout; see
+/// [`measure_text_with_line_height_and_family`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure_text_with_family(
+    text: &str,
+    size: f32,
+    family: FontFamily,
+    weight: FontWeight,
+    mono: bool,
+    tabular: bool,
+    wrap: TextWrap,
+    available_width: Option<f32>,
+) -> (f32, f32) {
+    measure_text_with_line_height_and_family(
+        text,
+        size,
+        line_height(size),
+        family,
+        weight,
+        mono,
+        tabular,
+        0.0,
+        wrap,
+        available_width,
+    )
+}
+
+/// Run `read` on the cached layout for these shaping inputs, shaping
+/// and caching it first on a miss. `read` runs with the cache borrowed,
+/// so it must not lay text out itself.
+#[allow(clippy::too_many_arguments)]
+fn with_cached_layout<R>(
+    text: &str,
+    size: f32,
+    line_height: f32,
+    family: FontFamily,
+    weight: FontWeight,
+    mono: bool,
+    tabular: bool,
+    letter_spacing: f32,
+    wrap: TextWrap,
+    available_width: Option<f32>,
+    read: impl FnOnce(&TextLayout) -> R,
+) -> R {
     // Cache by full shaping inputs. The intrinsic measurement pass
     // walks subtrees recursively at every flex level, so the same text
     // node easily gets shaped 2 × tree-depth times per frame.
@@ -422,12 +514,13 @@ pub fn layout_text_with_line_height_and_family(
     // amortizes all of that to a single hash lookup once the layout
     // has been computed for the first time. `TextLayout` is fully
     // owned (no borrows back into `FontSystem`), so the cached values
-    // are safe to clone out across frames. Bounded LRU keeps memory
+    // are safe to read across frames. Bounded LRU keeps memory
     // predictable; eviction is benign — the next call recomputes.
     // Probe with a reused thread-local key: the text is copied into
     // the scratch key's existing capacity, so cache hits perform zero
     // heap allocation. Only a miss materializes an owned key for the
     // insert (same cost as shaping's era anyway).
+    let mut read = Some(read);
     let cached = SHAPE_KEY_SCRATCH.with_borrow_mut(|key| {
         key.text.clear();
         key.text.push_str(text);
@@ -440,7 +533,10 @@ pub fn layout_text_with_line_height_and_family(
         key.letter_spacing_bits = letter_spacing.to_bits();
         key.wrap = wrap;
         key.available_width_bits = available_width.map(f32::to_bits);
-        SHAPE_CACHE.with_borrow_mut(|c| c.get(key).cloned())
+        SHAPE_CACHE.with_borrow_mut(|c| {
+            c.get(key)
+                .map(|layout| (read.take().expect("read once"))(layout))
+        })
     });
     if let Some(cached) = cached {
         SHAPE_CACHE_STATS.with_borrow_mut(|stats| {
@@ -476,15 +572,16 @@ pub fn layout_text_with_line_height_and_family(
         wrap,
         available_width_bits: available_width.map(f32::to_bits),
     };
+    let result = (read.take().expect("read once"))(&layout);
     SHAPE_CACHE.with_borrow_mut(|c| {
         if c.len() == SHAPE_CACHE_CAPACITY {
             SHAPE_CACHE_STATS.with_borrow_mut(|stats| {
                 stats.evictions += 1;
             });
         }
-        c.put(key, layout.clone());
+        c.put(key, layout);
     });
-    layout
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -561,7 +658,7 @@ pub fn ellipsize_text_with_family(
     if available_width <= 0.0 || text.is_empty() {
         return String::new();
     }
-    let full = layout_text_with_family(
+    let full_width = measure_text_with_family(
         text,
         size,
         family,
@@ -570,13 +667,14 @@ pub fn ellipsize_text_with_family(
         tabular,
         TextWrap::NoWrap,
         None,
-    );
-    if full.width <= available_width + 0.5 {
+    )
+    .0;
+    if full_width <= available_width + 0.5 {
         return text.to_string();
     }
 
     let ellipsis = "…";
-    let ellipsis_w = layout_text_with_family(
+    let ellipsis_w = measure_text_with_family(
         ellipsis,
         size,
         family,
@@ -586,7 +684,7 @@ pub fn ellipsize_text_with_family(
         TextWrap::NoWrap,
         None,
     )
-    .width;
+    .0;
     if ellipsis_w > available_width + 0.5 {
         return ellipsis.to_string();
     }
@@ -598,7 +696,7 @@ pub fn ellipsize_text_with_family(
         let mid = (lo + hi).div_ceil(2);
         let candidate: String = chars[..mid].iter().collect();
         let candidate = format!("{candidate}{ellipsis}");
-        let width = layout_text_with_family(
+        let width = measure_text_with_family(
             &candidate,
             size,
             family,
@@ -608,7 +706,7 @@ pub fn ellipsize_text_with_family(
             TextWrap::NoWrap,
             None,
         )
-        .width;
+        .0;
         if width <= available_width + 0.5 {
             lo = mid;
         } else {

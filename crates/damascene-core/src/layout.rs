@@ -4248,7 +4248,9 @@ fn leaf_intrinsic(c: &El, available_width: Option<f32>) -> Option<(f32, f32)> {
                 .map(|w| (w - inset.left - inset.right).max(1.0)),
         };
         let display = display_text_for_measure(c, text, content_available);
-        let layout = text_metrics::layout_text_with_line_height_and_family(
+        // Only the size is wanted: read it from the cached layout
+        // rather than take a copy of its lines.
+        let (layout_width, layout_height) = text_metrics::measure_text_with_line_height_and_family(
             &display,
             c.font_size,
             c.line_height,
@@ -4262,7 +4264,7 @@ fn leaf_intrinsic(c: &El, available_width: Option<f32>) -> Option<(f32, f32)> {
         );
         let w = match (content_available, c.width) {
             (Some(available), Size::Hug | Size::Aspect(_)) => {
-                let unwrapped = text_metrics::layout_text_with_family(
+                let (unwrapped_width, _) = text_metrics::measure_text_with_family(
                     text,
                     c.font_size,
                     c.font_family,
@@ -4272,14 +4274,14 @@ fn leaf_intrinsic(c: &El, available_width: Option<f32>) -> Option<(f32, f32)> {
                     TextWrap::NoWrap,
                     None,
                 );
-                unwrapped.width.min(available) + inset.left + inset.right
+                unwrapped_width.min(available) + inset.left + inset.right
             }
             (Some(available), Size::Fixed(_) | Size::Fill(_) | Size::Ch(_)) => {
                 available + inset.left + inset.right
             }
-            (None, _) => layout.width + inset.left + inset.right,
+            (None, _) => layout_width + inset.left + inset.right,
         };
-        let h = layout.height + inset.top + inset.bottom;
+        let h = layout_height + inset.top + inset.bottom;
         return Some(apply_min(c, w, h));
     }
     None
@@ -4464,7 +4466,11 @@ pub(crate) fn text_layout(
     ))
 }
 
-fn display_text_for_measure(c: &El, text: &str, available_width: Option<f32>) -> String {
+fn display_text_for_measure<'a>(
+    c: &El,
+    text: &'a str,
+    available_width: Option<f32>,
+) -> std::borrow::Cow<'a, str> {
     if let (TextWrap::Wrap, Some(max_lines), Some(width)) =
         (c.text_wrap, c.text_max_lines, available_width)
     {
@@ -4477,8 +4483,10 @@ fn display_text_for_measure(c: &El, text: &str, available_width: Option<f32>) ->
             width,
             max_lines.get() as usize,
         )
+        .into()
     } else {
-        text.to_string()
+        // The text as it is, borrowed: this is nearly every leaf.
+        text.into()
     }
 }
 
