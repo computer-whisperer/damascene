@@ -234,6 +234,33 @@ where
 /// TableColumn::new(Size::Hug).align_end()
 /// ```
 ///
+/// # Content-sized columns
+///
+/// A `Size::Hug` column is as wide as its widest cell, the header's
+/// included — CSS `table-layout: auto`, for the columns that ask for
+/// it. Rows are separate flex rows and cannot size each other, so the
+/// layout pass does it for them: under a [`table`] or a
+/// [`data_table`](crate::widgets::data_table::data_table) it measures
+/// every `Hug` cell at each position and fixes them all at the widest
+/// (issue #169; before that each row's cell hugged its own content and
+/// the columns after it did not line up). Three limits follow from how
+/// it works:
+///
+/// - It joins cells by position and by being *written* `Hug`, whoever
+///   built them. A row that spans the table with a single `Fill` cell
+///   (a group band) is not in column 0; a hand-built cell with
+///   `.width(Size::Hug)` at position 0 is; a row child whose width was
+///   never set is not, content-sized though it is.
+/// - It needs the rows. A row outside a table root hugs alone, and so
+///   does every row of a
+///   [`data_table_virtual`](crate::widgets::data_table::data_table_virtual),
+///   which builds its rows after columns are sized: give a virtual
+///   table's columns `fixed`, `ch` or `fill` widths. A table inside a
+///   virtual list's row is not reached either.
+/// - The width is the content's, whatever the table's: a `Hug` column
+///   wider than the table pushes the columns after it out past the
+///   clip. And a cell's own `max_width` still clamps that cell alone.
+///
 /// `align_end()` sets the *box* alignment only; a right-aligned numeric
 /// column usually also wants `.tabular_numerals()` on its text, which
 /// stays the caller's call because it depends on whether the values are
@@ -244,7 +271,8 @@ pub struct TableColumn {
     /// The column's width, applied to the header cell and every body
     /// cell at this position. `Size::Fill(w)` shares leftover width by
     /// weight (the stock cells' `Fill(1.0)` is the equal-columns
-    /// default); `Size::Fixed(px)` pins a gutter.
+    /// default); `Size::Fixed(px)` pins a gutter; `Size::Hug` is the
+    /// widest cell's width (see "Content-sized columns" above).
     pub width: Size,
     /// Horizontal alignment of the cell's content within that width.
     /// [`TextAlign::Start`] (the default) leaves the cell untouched.
@@ -902,6 +930,154 @@ mod tests {
             r.children[1].align,
             Align::Center,
             "a column cell aligns on its cross axis",
+        );
+    }
+
+    /// The cell at `(row, col)` of a laid-out `table([header, body])`,
+    /// counting the header's rows first.
+    fn cell_at(table: &El, row: usize, col: usize) -> &El {
+        table
+            .children
+            .iter()
+            .flat_map(|section| &section.children)
+            .nth(row)
+            .map(|row| &row.children[col])
+            .expect("row in range")
+    }
+
+    /// Issue #169: a `Size::Hug` column is one width, the widest of its
+    /// cells, the header's among them. Each row used to hug its own
+    /// cell, so the column after it started at a different x on every
+    /// row. The width is the widest cell's own: laid out alone, that
+    /// row's cell is exactly as wide.
+    #[test]
+    fn a_hug_column_is_its_widest_cell_wide_on_every_row() {
+        let cols = [TableColumn::new(Size::Hug), TableColumn::fill(1.0)];
+        let viewport = Rect::new(0.0, 0.0, 600.0, 200.0);
+        let render = |header: &str, cells: &[&str]| {
+            let mut root = table([
+                table_header([table_header_cells(&cols, [header, "Name"])]),
+                table_body(cells.iter().enumerate().map(|(i, cell)| {
+                    table_row_cells(format!("row:{i}"), &cols, [text(*cell), text("y")])
+                })),
+            ])
+            .height(Size::Fixed(200.0));
+            let bundle = crate::bundle::artifact::render_bundle_themed(
+                &mut root,
+                viewport,
+                &crate::Theme::default(),
+            );
+            assert!(bundle.lint.findings.is_empty(), "{}", bundle.lint.text());
+            root
+        };
+
+        // A body cell is the widest.
+        let alone = render("Id", &["a much longer cell"]);
+        let widest = cell_at(&alone, 1, 0).computed_rect.w;
+        let root = render("Id", &["x", "a much longer cell", "mid"]);
+        for row in 0..4 {
+            assert_eq!(cell_at(&root, row, 0).computed_rect.w, widest, "row {row}");
+            assert_eq!(
+                cell_at(&root, row, 1).computed_rect.x,
+                widest,
+                "row {row}: the next column starts where this one ends"
+            );
+        }
+
+        // The header is.
+        let root = render("A long header label", &["x", "y"]);
+        let header = cell_at(&root, 0, 0).computed_rect.w;
+        assert!(header > cell_at(&alone, 0, 0).computed_rect.w);
+        for row in 1..3 {
+            assert_eq!(cell_at(&root, row, 0).computed_rect.w, header, "row {row}");
+        }
+    }
+
+    /// Only `Hug` cells join a hug column. A row with one cell across
+    /// the whole table — a group band, a detail panel — sits at
+    /// position 0 without being a cell of column 0: it keeps its width
+    /// and lends the column none. And a table inside a cell is its own
+    /// table: its rows are not the outer one's.
+    #[test]
+    fn a_hug_column_leaves_spanning_rows_and_nested_tables_alone() {
+        let cols = [TableColumn::new(Size::Hug), TableColumn::fill(1.0)];
+        let inner_cols = [TableColumn::new(Size::Hug)];
+        let inner = table([table_body([table_row_cells(
+            "inner",
+            &inner_cols,
+            [text(
+                "an inner cell far wider than anything in the outer column",
+            )],
+        )])]);
+        let mut root = table([table_body([
+            table_row([table_cell(text(
+                "A band across every column, wider than column 0",
+            ))]),
+            table_row_cells("a", &cols, [text("x"), text("y")]),
+            table_row_cells("b", &cols, [text("wider"), inner]),
+        ])])
+        .height(Size::Fixed(300.0));
+        let mut state = crate::state::UiState::new();
+        crate::layout::layout(&mut root, &mut state, Rect::new(0.0, 0.0, 900.0, 300.0));
+
+        let band = cell_at(&root, 0, 0);
+        assert_eq!(band.width, Size::Fill(1.0), "the band is not rewritten");
+        assert_eq!(band.computed_rect.w, 900.0);
+        let column = cell_at(&root, 2, 0).computed_rect.w;
+        assert_eq!(cell_at(&root, 1, 0).computed_rect.w, column);
+        assert!(
+            column < 120.0,
+            "column 0 is `wider` wide, not the band or the inner table: {column}"
+        );
+        let inner_cell = &cell_at(&root, 2, 1).children[0].children[0].children[0];
+        assert!(
+            inner_cell.computed_rect.w > column,
+            "the inner table's column is sized by its own cell"
+        );
+    }
+
+    /// A table that never wrote `Hug` is laid out as it was. A row
+    /// child with no width set is content-sized, which is `Size::Hug`
+    /// in the field, but nobody asked for a column: a message across an
+    /// empty table must not widen the marker at position 0 of the rows
+    /// around it.
+    #[test]
+    fn only_a_written_hug_joins_a_column() {
+        let mut root = table([table_body([
+            table_row([text("No parts match the current filter")]),
+            table_row([text("•"), table_cell(text("R1"))]),
+        ])])
+        .height(Size::Fixed(200.0));
+        let mut state = crate::state::UiState::new();
+        crate::layout::layout(&mut root, &mut state, Rect::new(0.0, 0.0, 600.0, 200.0));
+
+        let message = cell_at(&root, 0, 0);
+        let marker = cell_at(&root, 1, 0);
+        assert_eq!(marker.width, Size::Hug, "an unset width is not rewritten");
+        assert!(
+            marker.computed_rect.w < 40.0 && message.computed_rect.w > 150.0,
+            "marker {} beside message {}",
+            marker.computed_rect.w,
+            message.computed_rect.w
+        );
+    }
+
+    /// A row is still a row when the app relabels it for assistive
+    /// technology — `Role::Option` for a table presented as a listbox.
+    /// Its cells line up with the rest.
+    #[test]
+    fn a_relabelled_row_keeps_its_place_in_a_hug_column() {
+        let cols = [TableColumn::new(Size::Hug), TableColumn::fill(1.0)];
+        let mut root = table([table_body([
+            table_row_cells("a", &cols, [text("x"), text("y")]).role(Role::Option),
+            table_row_cells("b", &cols, [text("a much longer cell"), text("y")]),
+        ])])
+        .height(Size::Fixed(200.0));
+        let mut state = crate::state::UiState::new();
+        crate::layout::layout(&mut root, &mut state, Rect::new(0.0, 0.0, 600.0, 200.0));
+        assert_eq!(
+            cell_at(&root, 0, 0).computed_rect.w,
+            cell_at(&root, 1, 0).computed_rect.w
         );
     }
 
