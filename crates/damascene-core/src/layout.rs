@@ -1508,7 +1508,7 @@ fn layout_virtual_dynamic_incremental(
     .clamp(0.0, max_offset);
 
     let (measure_start, _, measure_end) = index.visible_range(gap, provisional_offset, inner.h);
-    measure_dynamic_range(
+    let measured = measure_dynamic_range(
         node,
         DynamicRangeCtx {
             inner,
@@ -1574,6 +1574,7 @@ fn layout_virtual_dynamic_incremental(
         start,
         start_y,
         end,
+        measured,
         ui_state,
     );
     refresh_index_range(
@@ -1781,7 +1782,7 @@ fn layout_virtual_dynamic(
 
     let (measure_start, _, measure_end) =
         dynamic_visible_range(&row_heights, gap, provisional_offset, inner.h);
-    measure_dynamic_range(
+    let measured = measure_dynamic_range(
         node,
         DynamicRangeCtx {
             inner,
@@ -1845,6 +1846,7 @@ fn layout_virtual_dynamic(
         start,
         start_y,
         end,
+        measured,
         ui_state,
     );
 
@@ -2044,31 +2046,38 @@ fn dynamic_anchor_offset(
     Some(dynamic_row_top(row_heights, gap, idx) + row_point - viewport_y)
 }
 
+/// Builds and sizes the rows `start..end` to learn their heights, and
+/// hands them back, each with its index: the placement that follows
+/// ([`layout_dynamic_range`]) takes the ones still in view as they are,
+/// rather than have the app build each row a second time in the frame.
 fn measure_dynamic_range(
     node: &El,
     ctx: DynamicRangeCtx<'_>,
     start: usize,
     end: usize,
     ui_state: &mut UiState,
-) {
+) -> Vec<(usize, El)> {
     if start >= end {
-        return;
+        return Vec::new();
     }
     let mut new_measurements = Vec::new();
+    let mut rows = Vec::with_capacity(end - start);
     for idx in start..end {
         let key = ctx.keys.key(idx);
         let mut child = (ctx.build_row)(idx);
         assign_virtual_row_id(&mut child, &node.computed_id, idx);
-        // This realization exists only to measure: the height lands in
-        // the persistent per-row height store (`measured_row_heights`),
-        // which is what keeps re-measures rare across frames now that
-        // the per-pass intrinsic cache is gone (issue #59's dedup
-        // concern is handled by that store, not by an in-frame cache).
+        // The height lands in the persistent per-row height store
+        // (`measured_row_heights`), which is what keeps re-measures
+        // rare across frames now that the per-pass intrinsic cache is
+        // gone (issue #59's dedup concern is handled by that store, not
+        // by an in-frame cache).
         size_tree(&mut child, Some(ctx.inner.w), true);
         let actual_h = measure_dynamic_row(node, idx, ctx.inner.w, &child);
         new_measurements.push((key, actual_h));
+        rows.push((idx, child));
     }
     store_dynamic_measurements(node, ctx.width_bucket, new_measurements, ui_state);
+    rows
 }
 
 fn measure_dynamic_row(node: &El, idx: usize, width: f32, child: &El) -> f32 {
@@ -2132,6 +2141,12 @@ struct DynamicRealizedRow {
     rect: Rect,
 }
 
+/// Places the rows `start..end`. `measured` is what
+/// [`measure_dynamic_range`] built this frame, in index order, at this
+/// same width: a row among them is placed as it is, and only a row the
+/// measure did not reach (the offset settled elsewhere than it was
+/// provisionally) is built here.
+#[allow(clippy::too_many_arguments)]
 fn layout_dynamic_range(
     node: &mut El,
     ctx: DynamicRangeCtx<'_>,
@@ -2139,6 +2154,7 @@ fn layout_dynamic_range(
     start: usize,
     start_y: f32,
     end: usize,
+    measured: Vec<(usize, El)>,
     ui_state: &mut UiState,
 ) -> Vec<DynamicRealizedRow> {
     let gap = node.gap.max(0.0);
@@ -2146,15 +2162,27 @@ fn layout_dynamic_range(
     let mut realized = Vec::new();
     let mut realized_rows = Vec::new();
     let mut new_measurements = Vec::new();
+    let mut measured = measured.into_iter().peekable();
 
     for idx in start..end {
         let key = ctx.keys.key(idx);
-        let mut child = (ctx.build_row)(idx);
-        assign_virtual_row_id(&mut child, &node.computed_id, idx);
-        // Realized after the tree-wide sizing pass — size the fresh
-        // subtree at the list's inner width so `measure_dynamic_row`
-        // and the placement below read stored measures.
-        size_tree(&mut child, Some(ctx.inner.w), true);
+        while measured.next_if(|(i, _)| *i < idx).is_some() {}
+        let child = match measured.next_if(|(i, _)| *i == idx) {
+            // Built, given its id and sized by the measure, at this
+            // width.
+            Some((_, child)) => child,
+            None => {
+                let mut child = (ctx.build_row)(idx);
+                assign_virtual_row_id(&mut child, &node.computed_id, idx);
+                // Realized after the tree-wide sizing pass — size the
+                // fresh subtree at the list's inner width so
+                // `measure_dynamic_row` and the placement below read
+                // stored measures.
+                size_tree(&mut child, Some(ctx.inner.w), true);
+                child
+            }
+        };
+        let mut child = child;
         let actual_h = measure_dynamic_row(node, idx, ctx.inner.w, &child);
         new_measurements.push((key.clone(), actual_h));
 
@@ -4248,7 +4276,9 @@ fn leaf_intrinsic(c: &El, available_width: Option<f32>) -> Option<(f32, f32)> {
                 .map(|w| (w - inset.left - inset.right).max(1.0)),
         };
         let display = display_text_for_measure(c, text, content_available);
-        let layout = text_metrics::layout_text_with_line_height_and_family(
+        // Only the size is wanted: read it from the cached layout
+        // rather than take a copy of its lines.
+        let (layout_width, layout_height) = text_metrics::measure_text_with_line_height_and_family(
             &display,
             c.font_size,
             c.line_height,
@@ -4262,7 +4292,7 @@ fn leaf_intrinsic(c: &El, available_width: Option<f32>) -> Option<(f32, f32)> {
         );
         let w = match (content_available, c.width) {
             (Some(available), Size::Hug | Size::Aspect(_)) => {
-                let unwrapped = text_metrics::layout_text_with_family(
+                let (unwrapped_width, _) = text_metrics::measure_text_with_family(
                     text,
                     c.font_size,
                     c.font_family,
@@ -4272,14 +4302,14 @@ fn leaf_intrinsic(c: &El, available_width: Option<f32>) -> Option<(f32, f32)> {
                     TextWrap::NoWrap,
                     None,
                 );
-                unwrapped.width.min(available) + inset.left + inset.right
+                unwrapped_width.min(available) + inset.left + inset.right
             }
             (Some(available), Size::Fixed(_) | Size::Fill(_) | Size::Ch(_)) => {
                 available + inset.left + inset.right
             }
-            (None, _) => layout.width + inset.left + inset.right,
+            (None, _) => layout_width + inset.left + inset.right,
         };
-        let h = layout.height + inset.top + inset.bottom;
+        let h = layout_height + inset.top + inset.bottom;
         return Some(apply_min(c, w, h));
     }
     None
@@ -4464,7 +4494,11 @@ pub(crate) fn text_layout(
     ))
 }
 
-fn display_text_for_measure(c: &El, text: &str, available_width: Option<f32>) -> String {
+fn display_text_for_measure<'a>(
+    c: &El,
+    text: &'a str,
+    available_width: Option<f32>,
+) -> std::borrow::Cow<'a, str> {
     if let (TextWrap::Wrap, Some(max_lines), Some(width)) =
         (c.text_wrap, c.text_max_lines, available_width)
     {
@@ -4477,8 +4511,10 @@ fn display_text_for_measure(c: &El, text: &str, available_width: Option<f32>) ->
             width,
             max_lines.get() as usize,
         )
+        .into()
     } else {
-        text.to_string()
+        // The text as it is, borrowed: this is nearly every leaf.
+        text.into()
     }
 }
 
@@ -6397,6 +6433,44 @@ mod tests {
             assert!(
                 (h - 30.0).abs() < 0.5,
                 "expected cached height ≈ 30, got {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_list_dyn_builds_a_row_once_a_layout() {
+        // The list measures the rows in view before it places them. The
+        // rows it built to measure are the ones it places: the app's
+        // builder is not asked for a row twice in one layout. Row
+        // heights equal the estimate here, so the window measured and
+        // the window placed are the same rows.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let build = move || {
+            let count = count.clone();
+            crate::tree::virtual_list_dyn(
+                50,
+                30.0,
+                |i| format!("row-{i}"),
+                move |i| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    crate::tree::column([crate::widgets::text::text(format!("r{i}"))])
+                        .key(format!("row-{i}"))
+                        .height(Size::Fixed(30.0))
+                },
+            )
+        };
+        let mut state = UiState::new();
+        for frame in 0..3 {
+            let mut root = build();
+            asked.store(0, Ordering::Relaxed);
+            layout(&mut root, &mut state, Rect::new(0.0, 0.0, 300.0, 200.0));
+            assert!(!root.children.is_empty());
+            assert_eq!(
+                asked.load(Ordering::Relaxed),
+                root.children.len(),
+                "frame {frame}: one build for each row realized",
             );
         }
     }

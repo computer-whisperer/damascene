@@ -1,11 +1,8 @@
 //! Visual animation, caret blink, and state-summary helpers.
 
-use std::collections::HashSet;
-
 use web_time::Instant;
 
-use crate::anim::AnimProp;
-use crate::anim::tick::{HotTargets, Pacing, is_in_flight, tick_node};
+use crate::anim::tick::{HotTargets, Pacing, Tick, TickFrame, is_in_flight, tick_node};
 use crate::event::UiTarget;
 use crate::palette::Palette;
 use crate::tree::El;
@@ -16,11 +13,7 @@ impl UiState {
     /// Current eased state envelope amount in `[0, 1]` for `(id, kind)`.
     /// Missing entries read as `0.0`.
     pub fn envelope(&self, id: &std::sync::Arc<str>, kind: EnvelopeKind) -> f32 {
-        self.animation
-            .envelopes
-            .get(&(id.clone(), kind))
-            .copied()
-            .unwrap_or(0.0)
+        self.animation.envelope(id, kind)
     }
 
     /// Reset the caret-blink phase to "fully on": the painter holds
@@ -49,8 +42,6 @@ impl UiState {
         now: Instant,
         palette: &Palette,
     ) -> bool {
-        let mut visited: HashSet<(std::sync::Arc<str>, AnimProp)> = HashSet::new();
-        let mut needs_redraw = false;
         let mode = self.animation.mode;
         let pacing = Pacing {
             mode,
@@ -65,40 +56,49 @@ impl UiState {
             .focused
             .as_ref()
             .and_then(|t| crate::anim::tick::focus_within_claimant(root, &t.node_id));
-        let hot = HotTargets {
-            hovered: self.hovered.as_ref().map(|t| t.node_id.as_ref()),
-            focused: self.focused.as_ref().map(|t| t.node_id.as_ref()),
-            pressed: self.pressed.as_ref().map(|t| t.node_id.as_ref()),
-            focus_within_claimant: claimant.as_deref(),
+        self.animation.tick += 1;
+        let mut tick = Tick {
+            nodes: &mut self.animation.nodes,
+            node_states: &self.node_states.nodes,
+            frame: TickFrame {
+                hot: HotTargets {
+                    hovered: self.hovered.as_ref().map(|t| t.node_id.as_ref()),
+                    focused: self.focused.as_ref().map(|t| t.node_id.as_ref()),
+                    pressed: self.pressed.as_ref().map(|t| t.node_id.as_ref()),
+                    focus_within_claimant: claimant.as_deref(),
+                },
+                focus_visible: self.focus_visible,
+                tick: self.animation.tick,
+                now,
+                pacing,
+                palette,
+            },
+            needs_redraw: false,
         };
-        tick_node(
-            root,
-            &mut self.animation.animations,
-            &mut self.animation.envelopes,
-            &self.node_states.nodes,
-            hot,
-            self.focus_visible,
-            &mut visited,
-            now,
-            pacing,
-            palette,
-            &mut needs_redraw,
-        );
-        // GC: drop animations whose node left the tree this frame.
-        self.animation
-            .animations
-            .retain(|key, _| visited.contains(key));
-        // Build a set of live node ids once — used by both envelope and
-        // widget_state GC. Cheaper than the previous per-entry linear
-        // scan over `visited`, which now matters because widget_state
-        // entries can outnumber envelopes.
-        let live_ids: HashSet<&str> = visited.iter().map(|(id, _)| &**id).collect();
-        self.animation
-            .envelopes
-            .retain(|(id, _), _| live_ids.contains(id.as_ref()));
-        self.widget_states
-            .entries
-            .retain(|(id, _), _| live_ids.contains(id.as_str()));
+        tick_node(root, &mut tick);
+        let mut needs_redraw = tick.needs_redraw;
+        // GC, once the whole walk is done: a record no prop of which was
+        // stepped belongs to a node that left the tree (or stopped
+        // tracking anything), and a track not stepped no longer applies
+        // to its node (it lost its key, its `.animate()`, its fill…).
+        let stamp = self.animation.tick;
+        self.animation.nodes.retain(|_, node| {
+            if node.seen != stamp {
+                return false;
+            }
+            if node.tracks.iter().any(|track| track.seen != stamp) {
+                node.tracks.retain(|track| track.seen == stamp);
+            }
+            true
+        });
+        // Widget state lives as long as its node is one the tick
+        // tracks: the records left are exactly those ids.
+        if !self.widget_states.entries.is_empty() {
+            let nodes = &self.animation.nodes;
+            self.widget_states
+                .entries
+                .retain(|(id, _), _| nodes.contains_key(id.as_str()));
+        }
 
         // Caret blink. Resolve the new alpha from the activity age,
         // then keep requesting redraws as long as a capture_keys node
@@ -152,7 +152,7 @@ impl UiState {
     /// uses this (via the renderer's `PrepareResult`) to keep the redraw
     /// loop ticking only while there's motion.
     pub fn has_animations_in_flight(&self) -> bool {
-        self.animation.animations.values().any(is_in_flight)
+        self.animation.animations().any(is_in_flight)
     }
 
     /// One-line summary of interactive state for diagnostic logging.
@@ -166,15 +166,13 @@ impl UiState {
         };
         let mut env: Vec<String> = self
             .animation
-            .envelopes
-            .iter()
-            .map(|((id, kind), v)| format!("{id}/{kind:?}={v:.3}"))
+            .envelope_entries()
+            .map(|(id, kind, v)| format!("{id}/{kind:?}={v:.3}"))
             .collect();
         env.sort();
         let in_flight = self
             .animation
-            .animations
-            .values()
+            .animations()
             .filter(|a| is_in_flight(a))
             .count();
         format!(
@@ -184,7 +182,7 @@ impl UiState {
             key(&self.focused),
             env.join(","),
             in_flight,
-            self.animation.animations.len(),
+            self.animation.animations().count(),
         )
     }
 }
