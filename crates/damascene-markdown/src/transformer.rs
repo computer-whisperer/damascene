@@ -1750,7 +1750,7 @@ fn build_heading(
             // h3 — clamp the rest so deep nesting still renders.
             _ => h3(plain),
         };
-        return with_source_selection(el, "h", selection_source, key_range);
+        return with_source_selection(el.wrap_text(), "h", selection_source, key_range);
     }
     let role = match level {
         HeadingLevel::H1 => TextRole::Display,
@@ -2049,6 +2049,32 @@ mod tests {
         assert_eq!(bs[0].text_role, TextRole::Display);
         assert_eq!(bs[1].text_role, TextRole::Heading);
         assert_eq!(bs[2].text_role, TextRole::Title);
+    }
+
+    #[test]
+    fn plain_headings_wrap_in_a_narrow_column() {
+        let title =
+            "A heading that is too wide to fit on one line even at the smallest heading level";
+        for marker in ["#", "##", "###", "####", "#####", "######"] {
+            // Leave the heading 390px inside the page margins.
+            let mut doc = column([md(&format!("{marker} {title}")).width(Size::Fill(1.0))])
+                .padding(12.0)
+                .width(Size::Fixed(414.0));
+            let bundle = damascene_core::render_bundle_with_theme(
+                &mut doc,
+                &mut UiState::new(),
+                Rect::new(0.0, 0.0, 414.0, 400.0),
+                &Theme::default(),
+            );
+            assert_eq!(bundle.lint.text(), "no findings\n", "{marker}");
+            assert!(
+                bundle.draw_ops.iter().any(|op| matches!(
+                    op,
+                    DrawOp::GlyphRun { text, layout, .. } if text == title && layout.lines.len() > 1
+                )),
+                "{marker} should wrap the full title"
+            );
+        }
     }
 
     #[test]
