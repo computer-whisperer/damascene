@@ -253,22 +253,27 @@ fn push_node(
     let has_state_envelopes = n.key.is_some()
         && !n.no_hover
         && (!matches!(n.kind, Kind::Scrim | Kind::Viewport) || n.focusable);
+    let tracks_subtree_envelopes = n.is_interaction_region() || n.hover_alpha.is_some();
+    // One lookup for all of the node's envelope amounts, and none for
+    // a node of no tracked class.
+    let envelopes = if has_state_envelopes || n.focus_within || tracks_subtree_envelopes {
+        ui_state.animation.envelopes(&n.computed_id)
+    } else {
+        [0.0; EnvelopeKind::COUNT]
+    };
+    let envelope = |kind: EnvelopeKind| envelopes[kind.index()];
     let (hover_amount, press_amount, focus_ring_alpha) = if has_state_envelopes {
         (
-            ui_state.envelope(&n.computed_id, EnvelopeKind::Hover),
-            ui_state.envelope(&n.computed_id, EnvelopeKind::Press),
-            ui_state.envelope(&n.computed_id, EnvelopeKind::FocusRing),
+            envelope(EnvelopeKind::Hover),
+            envelope(EnvelopeKind::Press),
+            envelope(EnvelopeKind::FocusRing),
         )
     } else if n.focus_within {
         // `:focus-within` chrome is usually unkeyed, so it misses the
         // keyed-interactive probe above — but the tick tracks a
         // FocusRing envelope on it (see `anim::tick`) for the group
         // ring. Hover / press stay untracked.
-        (
-            0.0,
-            0.0,
-            ui_state.envelope(&n.computed_id, EnvelopeKind::FocusRing),
-        )
+        (0.0, 0.0, envelope(EnvelopeKind::FocusRing))
     } else {
         (0.0, 0.0, 0.0)
     };
@@ -340,11 +345,10 @@ fn push_node(
     // (focusable nodes plus `hover_alpha` consumers); other nodes read
     // back as `0.0` and don't contribute. Used immediately for
     // `hover_alpha` and below to update the cascade for descendants.
-    let self_interaction_envelope = if n.is_interaction_region() || n.hover_alpha.is_some() {
-        ui_state
-            .envelope(&n.computed_id, EnvelopeKind::SubtreeHover)
-            .max(ui_state.envelope(&n.computed_id, EnvelopeKind::SubtreePress))
-            .max(ui_state.envelope(&n.computed_id, EnvelopeKind::SubtreeFocus))
+    let self_interaction_envelope = if tracks_subtree_envelopes {
+        envelope(EnvelopeKind::SubtreeHover)
+            .max(envelope(EnvelopeKind::SubtreePress))
+            .max(envelope(EnvelopeKind::SubtreeFocus))
     } else {
         // The tick only tracks subtree envelopes on those two node
         // classes; everything else reads back 0.0 by construction.
@@ -8138,7 +8142,7 @@ mod tests {
         let mut state = UiState::new();
         crate::layout::layout(&mut root, &mut state, Rect::new(0.0, 0.0, 300.0, 200.0));
         let id = root.children[0].computed_id.clone();
-        state.animation.envelopes.insert((id.clone(), kind), amount);
+        state.animation.set_envelope(&id, kind, amount);
         draw_ops_with_theme(&root, &state, &Theme::default())
             .into_iter()
             .find_map(|op| match op {

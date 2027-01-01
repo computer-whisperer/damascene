@@ -1,14 +1,16 @@
 //! Visual-state animation tick — drives state envelopes (hover / press /
 //! focus ring) and app-driven prop tracks (`fill`, `text_color`, etc.).
 //!
-//! The animation map (`(computed_id, AnimProp) → Animation`) lives in
-//! [`crate::state::UiState`]. So does the envelope side map. This module
-//! owns the per-node walker that retargets, steps, and writes back —
-//! state envelopes go to `UiState::envelopes` (read by `draw_ops`), app
-//! props mutate the `El`'s author fields directly so the next build
-//! reads the eased value.
-
-use std::collections::HashSet;
+//! The per-node animation records (`computed_id → NodeAnimations`: the
+//! node's prop tracks and its envelope amounts) live in
+//! [`crate::state::UiState`]. This module owns the per-node walker that
+//! retargets, steps, and writes back — state envelopes go to the node's
+//! record (read by `draw_ops`), app props mutate the `El`'s author
+//! fields directly so the next build reads the eased value.
+//!
+//! The walk costs one map lookup per tracked node: the record holds
+//! everything the node's props need, and a tick stamp on it (and on each
+//! track) stands in for a set of what was visited.
 
 use rustc_hash::FxHashMap;
 // web_time::Instant works on wasm32 (std::time::Instant::now() panics there).
@@ -17,7 +19,7 @@ use web_time::Instant;
 use crate::anim::{AnimProp, AnimValue, Animation, Timing};
 use crate::palette::Palette;
 use crate::state::query::target_in_subtree;
-use crate::state::{AnimationMode, EnvelopeKind};
+use crate::state::{AnimationMode, AnimationTrack, EnvelopeKind, NodeAnimations};
 use crate::tree::{El, InteractionState, Kind};
 
 /// Snapshot of the active hover / focus / press leaf-targets for a
@@ -132,20 +134,28 @@ const SUBTREE_PROPS: &[AnimProp] = &[
     AnimProp::SubtreeFocusAmount,
 ];
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn tick_node(
-    node: &mut El,
-    anims: &mut FxHashMap<(std::sync::Arc<str>, AnimProp), Animation>,
-    envelopes: &mut FxHashMap<(std::sync::Arc<str>, EnvelopeKind), f32>,
-    node_states: &FxHashMap<std::sync::Arc<str>, InteractionState>,
-    hot: HotTargets<'_>,
-    focus_visible: bool,
-    visited: &mut HashSet<(std::sync::Arc<str>, AnimProp)>,
-    now: Instant,
-    pacing: Pacing,
-    palette: &Palette,
-    needs_redraw: &mut bool,
-) {
+/// What one tick knows that is the same for every node.
+#[derive(Copy, Clone)]
+pub(crate) struct TickFrame<'a> {
+    pub hot: HotTargets<'a>,
+    pub focus_visible: bool,
+    /// This tick's stamp (see [`NodeAnimations::seen`]).
+    pub tick: u64,
+    pub now: Instant,
+    pub pacing: Pacing,
+    pub palette: &'a Palette,
+}
+
+/// One walk of the tree by [`tick_node`].
+pub(crate) struct Tick<'a> {
+    pub nodes: &'a mut FxHashMap<std::sync::Arc<str>, NodeAnimations>,
+    pub node_states: &'a FxHashMap<std::sync::Arc<str>, InteractionState>,
+    pub frame: TickFrame<'a>,
+    /// Set when any track is still in flight.
+    pub needs_redraw: bool,
+}
+
+pub(crate) fn tick_node(node: &mut El, tick: &mut Tick<'_>) {
     if !node.computed_id.is_empty() {
         // App-driven props: on nodes that opted in via .animate(), or
         // that carry an enter transition (which needs the same
@@ -154,25 +164,6 @@ pub(crate) fn tick_node(
         let app_timing = node
             .animate_timing()
             .or(node.enter_spec().map(|e| e.timing));
-        if let Some(timing) = app_timing {
-            for &prop in APP_PROPS {
-                process_prop(
-                    node,
-                    prop,
-                    timing,
-                    anims,
-                    envelopes,
-                    node_states,
-                    hot,
-                    focus_visible,
-                    visited,
-                    now,
-                    pacing,
-                    palette,
-                    needs_redraw,
-                );
-            }
-        }
         // Per-node state envelopes: only on keyed interactive nodes;
         // the library always tracks these, no author opt-in. Two classes
         // of keyed-but-non-interactive node opt out, so their fill stays
@@ -191,51 +182,6 @@ pub(crate) fn tick_node(
         // so a focusable viewport tracks it (keyboard navigation, #144)
         // while its fill stays static under the cursor.
         let tracks_state_envelopes = node.key.is_some() && !node.no_hover;
-        if tracks_state_envelopes {
-            let chrome = matches!(node.kind, Kind::Scrim | Kind::Viewport);
-            for &prop in STATE_PROPS {
-                if chrome && !(node.focusable && matches!(prop, AnimProp::FocusRingAlpha)) {
-                    continue;
-                }
-                let timing = state_timing_for(prop);
-                process_prop(
-                    node,
-                    prop,
-                    timing,
-                    anims,
-                    envelopes,
-                    node_states,
-                    hot,
-                    focus_visible,
-                    visited,
-                    now,
-                    pacing,
-                    palette,
-                    needs_redraw,
-                );
-            }
-        } else if node.focus_within {
-            // `:focus-within` chrome is usually unkeyed (input_group's
-            // trough) and so skips the keyed-interactive tracking above
-            // — but its group ring needs the same eased FocusRing
-            // envelope a focused node gets, keyed by this node's id so
-            // fade-out keeps easing after focus leaves the subtree.
-            process_prop(
-                node,
-                AnimProp::FocusRingAlpha,
-                state_timing_for(AnimProp::FocusRingAlpha),
-                anims,
-                envelopes,
-                node_states,
-                hot,
-                focus_visible,
-                visited,
-                now,
-                pacing,
-                palette,
-                needs_redraw,
-            );
-        }
         // Subtree envelopes: tracked on focusable nodes (so the
         // draw-time cascade can read the nearest focusable ancestor's
         // envelope) and on any node carrying `hover_alpha` (so
@@ -244,80 +190,125 @@ pub(crate) fn tick_node(
         // one). Plain keyed-but-not-focusable nodes don't need them,
         // and a focusable `viewport()` is deliberately not a region
         // (see `El::is_interaction_region`).
-        if node.is_interaction_region() || node.hover_alpha.is_some() {
-            for &prop in SUBTREE_PROPS {
-                let timing = state_timing_for(prop);
+        let tracks_subtree_envelopes = node.is_interaction_region() || node.hover_alpha.is_some();
+        let chrome = matches!(node.kind, Kind::Scrim | Kind::Viewport);
+        // Most nodes track nothing (plain text, layout boxes) and are
+        // passed without touching the map: only a node of a class with
+        // a prop to step is looked up. (A keyed Scrim or Viewport that
+        // is not focusable steps none of the state props below.) Being
+        // looked up does not make a node live — stepping a prop does,
+        // see `process_prop` — so this test only has to let through
+        // every node that will step one.
+        if app_timing.is_some()
+            || (tracks_state_envelopes && (!chrome || node.focusable))
+            || (!tracks_state_envelopes && node.focus_within)
+            || tracks_subtree_envelopes
+        {
+            let frame = tick.frame;
+            // Only the per-node hover / press targets read the node's
+            // interaction state; the map holds the few nodes that have
+            // one.
+            let state = if tracks_state_envelopes && !tick.node_states.is_empty() {
+                tick.node_states
+                    .get(&*node.computed_id)
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                InteractionState::default()
+            };
+            let record = tick.nodes.entry(node.computed_id.clone()).or_default();
+            let needs_redraw = &mut tick.needs_redraw;
+            if let Some(timing) = app_timing {
+                for &prop in APP_PROPS {
+                    process_prop(node, prop, timing, record, state, frame, needs_redraw);
+                }
+            }
+            if tracks_state_envelopes {
+                for &prop in STATE_PROPS {
+                    if chrome && !(node.focusable && matches!(prop, AnimProp::FocusRingAlpha)) {
+                        continue;
+                    }
+                    let timing = state_timing_for(prop);
+                    process_prop(node, prop, timing, record, state, frame, needs_redraw);
+                }
+            } else if node.focus_within {
+                // `:focus-within` chrome is usually unkeyed (input_group's
+                // trough) and so skips the keyed-interactive tracking above
+                // — but its group ring needs the same eased FocusRing
+                // envelope a focused node gets, keyed by this node's id so
+                // fade-out keeps easing after focus leaves the subtree.
                 process_prop(
                     node,
-                    prop,
-                    timing,
-                    anims,
-                    envelopes,
-                    node_states,
-                    hot,
-                    focus_visible,
-                    visited,
-                    now,
-                    pacing,
-                    palette,
+                    AnimProp::FocusRingAlpha,
+                    state_timing_for(AnimProp::FocusRingAlpha),
+                    record,
+                    state,
+                    frame,
                     needs_redraw,
                 );
+            }
+            if tracks_subtree_envelopes {
+                for &prop in SUBTREE_PROPS {
+                    let timing = state_timing_for(prop);
+                    process_prop(node, prop, timing, record, state, frame, needs_redraw);
+                }
             }
         }
     }
     for child in &mut node.children {
-        tick_node(
-            child,
-            anims,
-            envelopes,
-            node_states,
-            hot,
-            focus_visible,
-            visited,
-            now,
-            pacing,
-            palette,
-            needs_redraw,
-        );
+        tick_node(child, tick);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_prop(
     node: &mut El,
     prop: AnimProp,
     timing: Timing,
-    anims: &mut FxHashMap<(std::sync::Arc<str>, AnimProp), Animation>,
-    envelopes: &mut FxHashMap<(std::sync::Arc<str>, EnvelopeKind), f32>,
-    node_states: &FxHashMap<std::sync::Arc<str>, InteractionState>,
-    hot: HotTargets<'_>,
-    focus_visible: bool,
-    visited: &mut HashSet<(std::sync::Arc<str>, AnimProp)>,
-    now: Instant,
-    pacing: Pacing,
-    palette: &Palette,
+    record: &mut NodeAnimations,
+    state: InteractionState,
+    frame: TickFrame<'_>,
     needs_redraw: &mut bool,
 ) {
-    let state = node_states
-        .get(&*node.computed_id)
-        .copied()
-        .unwrap_or_default();
+    let TickFrame {
+        hot,
+        focus_visible,
+        tick,
+        now,
+        pacing,
+        palette,
+    } = frame;
     let Some(target) = compute_target(node, prop, state, hot, focus_visible, palette) else {
         return;
     };
-    let key = (node.computed_id.clone(), prop);
-    visited.insert(key.clone());
-    let anim = anims.entry(key).or_insert_with(|| {
-        // First frame this (node, prop) is tracked — i.e. the node just
-        // mounted (trackers are GC'd only when a node leaves the tree).
-        // An enter transition seeds the tracker at its `from` value so
-        // the prop eases in; everything else starts settled at target.
-        let from = node
-            .enter_spec()
-            .and_then(|e| e.seed_for(prop, target))
-            .unwrap_or(target);
-        Animation::new(from, target, timing, now)
-    });
+    let index = match record.tracks.iter().position(|track| track.prop == prop) {
+        Some(index) => index,
+        None => {
+            // First frame this (node, prop) is tracked — i.e. the node just
+            // mounted (trackers are GC'd only when a node leaves the tree).
+            // An enter transition seeds the tracker at its `from` value so
+            // the prop eases in; everything else starts settled at target.
+            let from = node
+                .enter_spec()
+                .and_then(|e| e.seed_for(prop, target))
+                .unwrap_or(target);
+            record.tracks.push(AnimationTrack {
+                prop,
+                seen: tick,
+                anim: Animation::new(from, target, timing, now),
+            });
+            record.tracks.len() - 1
+        }
+    };
+    // Stepping a prop is what makes the node, and the track, live for
+    // this tick: the walk's end drops every record and track left
+    // unstamped (`UiState::tick_visual_animations`). Not at the end of
+    // this node's visit — another node may share its id (two siblings
+    // under one key) and step the rest of the record's tracks later in
+    // the walk.
+    record.seen = tick;
+    let track = &mut record.tracks[index];
+    track.seen = tick;
+    let anim = &mut track.anim;
     anim.retarget(target, now);
     let settled = match pacing.mode {
         // Reduced motion settles the movement props on the spot — the
@@ -334,7 +325,8 @@ fn process_prop(
             true
         }
     };
-    write_prop(node, prop, anim.current, envelopes);
+    let current = anim.current;
+    write_prop(node, prop, current, record);
     if !settled {
         *needs_redraw = true;
     }
@@ -456,51 +448,28 @@ fn state_timing_for(prop: AnimProp) -> Timing {
     }
 }
 
-fn write_prop(
-    n: &mut El,
-    prop: AnimProp,
-    value: AnimValue,
-    envelopes: &mut FxHashMap<(std::sync::Arc<str>, EnvelopeKind), f32>,
-) {
+fn write_prop(n: &mut El, prop: AnimProp, value: AnimValue, record: &mut NodeAnimations) {
     match (prop, value) {
         (AnimProp::AppFill, AnimValue::Color(c)) => n.fill = Some(c),
         (AnimProp::AppStroke, AnimValue::Color(c)) => n.stroke = Some(c),
         (AnimProp::AppTextColor, AnimValue::Color(c)) => n.text_color = Some(c),
         (AnimProp::HoverAmount, AnimValue::Float(v)) => {
-            envelopes.insert(
-                (n.computed_id.clone(), EnvelopeKind::Hover),
-                v.clamp(0.0, 1.0),
-            );
+            record.set_envelope(EnvelopeKind::Hover, v.clamp(0.0, 1.0));
         }
         (AnimProp::PressAmount, AnimValue::Float(v)) => {
-            envelopes.insert(
-                (n.computed_id.clone(), EnvelopeKind::Press),
-                v.clamp(0.0, 1.0),
-            );
+            record.set_envelope(EnvelopeKind::Press, v.clamp(0.0, 1.0));
         }
         (AnimProp::FocusRingAlpha, AnimValue::Float(v)) => {
-            envelopes.insert(
-                (n.computed_id.clone(), EnvelopeKind::FocusRing),
-                v.clamp(0.0, 1.0),
-            );
+            record.set_envelope(EnvelopeKind::FocusRing, v.clamp(0.0, 1.0));
         }
         (AnimProp::SubtreeHoverAmount, AnimValue::Float(v)) => {
-            envelopes.insert(
-                (n.computed_id.clone(), EnvelopeKind::SubtreeHover),
-                v.clamp(0.0, 1.0),
-            );
+            record.set_envelope(EnvelopeKind::SubtreeHover, v.clamp(0.0, 1.0));
         }
         (AnimProp::SubtreePressAmount, AnimValue::Float(v)) => {
-            envelopes.insert(
-                (n.computed_id.clone(), EnvelopeKind::SubtreePress),
-                v.clamp(0.0, 1.0),
-            );
+            record.set_envelope(EnvelopeKind::SubtreePress, v.clamp(0.0, 1.0));
         }
         (AnimProp::SubtreeFocusAmount, AnimValue::Float(v)) => {
-            envelopes.insert(
-                (n.computed_id.clone(), EnvelopeKind::SubtreeFocus),
-                v.clamp(0.0, 1.0),
-            );
+            record.set_envelope(EnvelopeKind::SubtreeFocus, v.clamp(0.0, 1.0));
         }
         (AnimProp::AppOpacity, AnimValue::Float(v)) => n.opacity = v.clamp(0.0, 1.0),
         (AnimProp::AppScale, AnimValue::Float(v)) => n.scale = v.max(0.0),
