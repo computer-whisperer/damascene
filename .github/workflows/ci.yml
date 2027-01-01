@@ -108,6 +108,9 @@ jobs:
       - name: Run library tests
         run: cargo test --workspace --lib --locked
 
+      - name: Test Markdown without syntax highlighting
+        run: cargo test -p damascene-markdown --no-default-features --lib --locked
+
       - name: Run doctests
         run: cargo test --workspace --doc --locked
 

@@ -2645,6 +2645,16 @@ mod tests {
         assert!(body.font_mono);
     }
 
+    #[cfg(not(feature = "highlighting"))]
+    #[test]
+    fn fenced_rust_code_block_stays_plain_without_highlighting() {
+        let bs = blocks("```rust\nfn main() {}\n```");
+        let body = &bs[0].children[0];
+        assert_eq!(body.kind, Kind::Text);
+        assert_eq!(body.text.as_deref(), Some("fn main() {}"));
+        assert!(body.font_mono);
+    }
+
     /// With the `highlighting` feature enabled (default), a fenced
     /// block tagged with a recognised language tokenises into a
     /// `text_runs` paragraph wrapped in the same code-block chrome.

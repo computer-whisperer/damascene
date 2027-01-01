@@ -76,8 +76,8 @@
 //!   wikilinks. (Their *content* flattens into plain paragraphs or the
 //!   surrounding inline flow rather than being dropped.)
 
-#[cfg(feature = "highlighting")]
 mod cache;
+#[cfg(feature = "highlighting")]
 mod highlight;
 
 mod transformer;
