@@ -981,11 +981,15 @@ fn build_heading(tag: &str, runs: Vec<El>) -> El {
     // Headings h4–h6 clamp to h3 to match damascene-markdown's behaviour.
     let plain = single_plain_text(&runs);
     if let Some(plain) = plain {
-        return match tag {
+        let el = match tag {
             "h1" => h1(plain),
             "h2" => h2(plain),
             _ => h3(plain),
         };
+        // `h1` / `h2` / `h3` are single-line by default; an HTML heading
+        // is a block and wraps in its column, as the styled branch below
+        // and damascene-markdown's plain headings do.
+        return el.wrap_text();
     }
     let role = match tag {
         "h1" => TextRole::Display,
@@ -1684,6 +1688,36 @@ mod tests {
         assert_eq!(bs[1].text_role, TextRole::Heading);
         assert_eq!(bs[2].text_role, TextRole::Title);
         assert_eq!(bs[0].text.as_deref(), Some("One"));
+    }
+
+    #[test]
+    fn plain_headings_wrap_in_a_narrow_column() {
+        // A heading of plain text takes the `h1` / `h2` / `h3` branch,
+        // which left it on one line: wider than a phone's column, it
+        // ran out of its box while a heading with any inline styling
+        // wrapped.
+        let title =
+            "A heading that is too wide to fit on one line even at the smallest heading level";
+        for tag in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+            // Leave the heading 390px inside the page margins.
+            let mut doc = column([html(&format!("<{tag}>{title}</{tag}>")).width(Size::Fill(1.0))])
+                .padding(12.0)
+                .width(Size::Fixed(414.0));
+            let bundle = damascene_core::render_bundle_with_theme(
+                &mut doc,
+                &mut damascene_core::UiState::new(),
+                Rect::new(0.0, 0.0, 414.0, 400.0),
+                &Theme::default(),
+            );
+            assert_eq!(bundle.lint.text(), "no findings\n", "{tag}");
+            assert!(
+                bundle.draw_ops.iter().any(|op| matches!(
+                    op,
+                    DrawOp::GlyphRun { text, layout, .. } if text == title && layout.lines.len() > 1
+                )),
+                "{tag} should wrap the full title"
+            );
+        }
     }
 
     #[test]
