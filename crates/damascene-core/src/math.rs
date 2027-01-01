@@ -852,16 +852,16 @@ impl OpenTypeDelimiterVariants {
 
 impl OpenTypeMathConstants {
     fn font_units(&self, value: i16, size: f32) -> Option<f32> {
-        (value > 0 && self.units_per_em > 0.0).then(|| value as f32 / self.units_per_em * size)
+        (value > 0 && self.units_per_em > 0.0).then_some(value as f32 / self.units_per_em * size)
     }
 
     fn signed_font_units(&self, value: i16, size: f32) -> Option<f32> {
-        (value != 0 && self.units_per_em > 0.0).then(|| value as f32 / self.units_per_em * size)
+        (value != 0 && self.units_per_em > 0.0).then_some(value as f32 / self.units_per_em * size)
     }
 
     fn script_scale(&self, size: f32) -> Option<f32> {
         (self.script_percent_scale_down > 0)
-            .then(|| size * self.script_percent_scale_down as f32 / 100.0)
+            .then_some(size * self.script_percent_scale_down as f32 / 100.0)
     }
 
     fn fraction_rule_thickness(&self, size: f32) -> Option<f32> {
@@ -967,7 +967,7 @@ impl OpenTypeMathConstants {
 
     fn radical_degree_bottom_raise_fraction(&self) -> Option<f32> {
         (self.radical_degree_bottom_raise_percent > 0)
-            .then(|| self.radical_degree_bottom_raise_percent as f32 / 100.0)
+            .then_some(self.radical_degree_bottom_raise_percent as f32 / 100.0)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -995,7 +995,8 @@ impl OpenTypeMathConstants {
             .iter()
             .find(|variants| variants.delimiter == delimiter)?
             .max_advance();
-        (advance > 0 && self.units_per_em > 0.0).then(|| advance as f32 / self.units_per_em * size)
+        (advance > 0 && self.units_per_em > 0.0)
+            .then_some(advance as f32 / self.units_per_em * size)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1065,12 +1066,12 @@ impl OpenTypeMathConstants {
 
     fn min_connector_overlap(&self, size: f32) -> Option<f32> {
         (self.min_connector_overlap > 0 && self.units_per_em > 0.0)
-            .then(|| self.min_connector_overlap as f32 / self.units_per_em * size)
+            .then_some(self.min_connector_overlap as f32 / self.units_per_em * size)
     }
 
     fn delimited_sub_formula_min_height(&self, size: f32) -> Option<f32> {
         (self.delimited_sub_formula_min_height > 0 && self.units_per_em > 0.0)
-            .then(|| self.delimited_sub_formula_min_height as f32 / self.units_per_em * size)
+            .then_some(self.delimited_sub_formula_min_height as f32 / self.units_per_em * size)
     }
 }
 
