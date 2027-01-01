@@ -58,6 +58,9 @@ build-test:
   script:
     - cargo build --workspace --all-targets --locked
     - cargo test --workspace --lib --locked
+    # Alone, so workspace feature unification cannot turn `highlighting`
+    # back on: the crate must build and pass without it (#170).
+    - cargo test -p damascene-markdown --no-default-features --lib --locked
     - cargo test --workspace --doc --locked
     - RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
     - cargo run -p damascene-tools --bin dump_showcase_bundles --locked
