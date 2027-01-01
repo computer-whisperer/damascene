@@ -31,8 +31,8 @@ impl UiState {
     /// forward to `now`, and write back: app-driven props mutate the
     /// El's `fill` / `text_color` / `stroke` / `opacity` / `translate` /
     /// `scale` (so the next rebuild reads the eased value); state
-    /// envelopes are written to the envelope side map for `draw_ops` to
-    /// modulate visuals from.
+    /// envelopes are written to the node's animation record for
+    /// `draw_ops` to modulate visuals from.
     ///
     /// Returns `true` if any animation is still in flight; the host
     /// should request another redraw next frame.

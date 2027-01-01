@@ -108,10 +108,11 @@ const APP_PROPS: &[AnimProp] = &[
 
 /// Per-node state envelopes, processed *after* app props. Always tracked
 /// on keyed interactive nodes — no author opt-in. Each is a 0..1 amount
-/// written to `UiState::envelopes`; `apply_state` in `draw_ops` mixes
-/// the build-time visual toward the state-modulated visual based on it.
-/// Drives single-target visuals (hover-lighten, press-darken, focus-
-/// ring fade) — exactly one node owns each at a time.
+/// written to the node's record (`NodeAnimations::envelopes`);
+/// `apply_state` in `draw_ops` mixes the build-time visual toward the
+/// state-modulated visual based on it. Drives single-target visuals
+/// (hover-lighten, press-darken, focus-ring fade) — exactly one node
+/// owns each at a time.
 const STATE_PROPS: &[AnimProp] = &[
     AnimProp::HoverAmount,
     AnimProp::PressAmount,

@@ -5,8 +5,8 @@
 //! or custom shader, with uniforms packed) or a `GlyphRun`.
 //!
 //! State styling lands here on the CPU side. Hover lightens / press
-//! darkens / ring fade come from the eased envelopes in
-//! `UiState`'s eased envelope side map, written by
+//! darkens / ring fade come from the eased envelope amounts in each
+//! node's animation record in `UiState`, written by
 //! [`UiState::tick_visual_animations`] in the prior pass. What this
 //! module computes are the deltas: lerp the build-time colours toward
 //! the state-modulated ones by the envelope amount. Disabled and
