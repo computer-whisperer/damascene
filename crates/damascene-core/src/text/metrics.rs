@@ -9,6 +9,7 @@
 // Lock in full per-item documentation for this module (issue #73).
 #![warn(missing_docs)]
 
+use super::atlas::RunStyle;
 use crate::tokens;
 use crate::tree::{FontFamily, FontWeight, TextWrap};
 use cosmic_text::{
@@ -416,6 +417,7 @@ pub fn layout_text_with_line_height_and_family(
 ) -> TextLayout {
     with_cached_layout(
         text,
+        &[],
         size,
         line_height,
         family,
@@ -423,6 +425,31 @@ pub fn layout_text_with_line_height_and_family(
         mono,
         tabular,
         letter_spacing,
+        wrap,
+        available_width,
+        TextLayout::clone,
+    )
+}
+
+pub(crate) fn layout_runs(
+    runs: &[(String, RunStyle)],
+    size: f32,
+    line_height: f32,
+    family: FontFamily,
+    wrap: TextWrap,
+    available_width: Option<f32>,
+) -> TextLayout {
+    let text: String = runs.iter().map(|(s, _)| s.as_str()).collect();
+    with_cached_layout(
+        &text,
+        runs,
+        size,
+        line_height,
+        family,
+        FontWeight::Regular,
+        false,
+        false,
+        0.0,
         wrap,
         available_width,
         TextLayout::clone,
@@ -449,6 +476,7 @@ pub(crate) fn measure_text_with_line_height_and_family(
 ) -> (f32, f32) {
     with_cached_layout(
         text,
+        &[],
         size,
         line_height,
         family,
@@ -495,6 +523,7 @@ pub(crate) fn measure_text_with_family(
 #[allow(clippy::too_many_arguments)]
 fn with_cached_layout<R>(
     text: &str,
+    runs: &[(String, RunStyle)],
     size: f32,
     line_height: f32,
     family: FontFamily,
@@ -524,6 +553,8 @@ fn with_cached_layout<R>(
     let cached = SHAPE_KEY_SCRATCH.with_borrow_mut(|key| {
         key.text.clear();
         key.text.push_str(text);
+        key.runs.clear();
+        key.runs.extend(runs.iter().map(run_key));
         key.size_bits = size.to_bits();
         key.line_height_bits = line_height.to_bits();
         key.family = family;
@@ -550,6 +581,7 @@ fn with_cached_layout<R>(
     });
     let layout = layout_text_uncached(
         text,
+        runs,
         size,
         line_height,
         family,
@@ -562,6 +594,7 @@ fn with_cached_layout<R>(
     );
     let key = ShapeKey {
         text: text.to_owned(),
+        runs: runs.iter().map(run_key).collect(),
         size_bits: size.to_bits(),
         line_height_bits: line_height.to_bits(),
         family,
@@ -587,6 +620,7 @@ fn with_cached_layout<R>(
 #[allow(clippy::too_many_arguments)]
 fn layout_text_uncached(
     text: &str,
+    runs: &[(String, RunStyle)],
     size: f32,
     line_height: f32,
     family: FontFamily,
@@ -603,6 +637,7 @@ fn layout_text_uncached(
     // heuristic below survives only as the no-cosmic fallback.
     if let Some(layout) = layout_text_cosmic(
         text,
+        runs,
         size,
         line_height,
         shaping_family(family, mono),
@@ -1330,6 +1365,7 @@ pub fn character_metrics(
     let family = shaping_family(family, mono);
     let key = ShapeKey {
         text: text.to_owned(),
+        runs: Vec::new(),
         size_bits: size.to_bits(),
         line_height_bits: 0,
         family,
@@ -1739,6 +1775,7 @@ pub fn wrap_lines_with_family(
 ) -> Vec<String> {
     if let Some(layout) = layout_text_cosmic(
         text,
+        &[],
         size,
         line_height(size),
         shaping_family(family, mono),
@@ -1822,6 +1859,7 @@ pub fn line_width_with_family(
 ) -> f32 {
     if let Some(layout) = layout_text_cosmic(
         text,
+        &[],
         size,
         line_height(size),
         shaping_family(family, mono),
@@ -1944,6 +1982,7 @@ pub(crate) fn tabular_features() -> FontFeatures {
 #[allow(clippy::too_many_arguments)]
 fn layout_text_cosmic(
     text: &str,
+    runs: &[(String, RunStyle)],
     size: f32,
     line_height: f32,
     family: FontFamily,
@@ -1963,7 +2002,7 @@ fn layout_text_cosmic(
         wrap,
         available_width,
     };
-    with_font_system(|font_system| layout_text_cosmic_with(font_system, text, options))
+    with_font_system(|font_system| layout_text_cosmic_with(font_system, text, runs, options))
 }
 
 #[derive(Copy, Clone)]
@@ -1981,6 +2020,7 @@ struct CosmicLayoutOptions {
 fn layout_text_cosmic_with(
     font_system: &mut FontSystem,
     text: &str,
+    runs: &[(String, RunStyle)],
     options: CosmicLayoutOptions,
 ) -> Option<TextLayout> {
     let CosmicLayoutOptions {
@@ -2017,7 +2057,17 @@ fn layout_text_cosmic_with(
         // param is CSS-like px.
         attrs = attrs.letter_spacing(letter_spacing / size);
     }
-    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    if runs.is_empty() {
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    } else {
+        super::atlas::set_rich_text(
+            &mut buffer,
+            runs,
+            size,
+            family.family_name(),
+            crate::ir::TextAnchor::Start,
+        );
+    }
     buffer.shape_until_scroll(font_system, false);
 
     let mut lines = Vec::new();
@@ -2085,6 +2135,33 @@ pub(crate) fn font_system_face_count_for_tests() -> usize {
     with_font_system(|font_system| font_system.db().len())
 }
 
+// Run boundaries and font attributes affect wrapping. Keep paint-only data
+// such as colors and link targets out of the measurement cache.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RunKey {
+    bytes: usize,
+    family: FontFamily,
+    weight: FontWeight,
+    italic: bool,
+    tabular: bool,
+    letter_spacing_bits: u32,
+}
+
+fn run_key((text, style): &(String, RunStyle)) -> RunKey {
+    RunKey {
+        bytes: text.len(),
+        family: if style.mono {
+            style.mono_family
+        } else {
+            style.family
+        },
+        weight: style.weight,
+        italic: style.italic,
+        tabular: style.tabular_numerals,
+        letter_spacing_bits: style.letter_spacing().to_bits(),
+    }
+}
+
 /// Cache key for [`layout_text_with_line_height_and_family`]. Captures
 /// every input that influences the produced [`TextLayout`]; floats are
 /// stored as `to_bits` so they participate in `Hash` / `Eq` directly.
@@ -2096,6 +2173,7 @@ struct ShapeKey {
     /// `String` (not `Box<str>`) so the thread-local scratch key can
     /// reuse its capacity across lookups — hits allocate nothing.
     text: String,
+    runs: Vec<RunKey>,
     size_bits: u32,
     line_height_bits: u32,
     family: FontFamily,
@@ -2123,6 +2201,7 @@ thread_local! {
     /// `layout_text_with_line_height_and_family`.
     static SHAPE_KEY_SCRATCH: RefCell<ShapeKey> = RefCell::new(ShapeKey {
         text: String::new(),
+        runs: Vec::new(),
         size_bits: 0,
         line_height_bits: 0,
         family: FontFamily::default(),

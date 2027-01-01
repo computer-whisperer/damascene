@@ -989,51 +989,8 @@ impl GlyphAtlas {
         // glyph button labels show up flush-left.
         buffer.set_size(available_width, None);
 
-        // Clone to a local so the immutable borrow on self.default_family
-        // doesn't conflict with the mutable font_system borrow below.
-        let primary_family = runs
-            .iter()
-            .find(|(_, style)| !style.mono)
-            .map(|(_, style)| style.family.family_name().to_string())
-            .unwrap_or_else(|| self.default_family().to_string());
-        let default_attrs = Attrs::new().family(Family::Name(&primary_family));
-        // Mono runs resolve to `style.mono_family` (themed via
-        // `Theme::mono_font_family`, default `JetBrainsMono`), so
-        // proportional + code runs in the same paragraph land on
-        // different fontdb faces.
-        let spans = runs.iter().enumerate().map(|(i, (text, style))| {
-            let family = if style.mono {
-                style.mono_family.family_name()
-            } else {
-                style.family.family_name()
-            };
-            let mut attrs = Attrs::new()
-                .family(Family::Name(family))
-                .weight(cosmic_weight(style.weight))
-                .style(if style.italic {
-                    Style::Italic
-                } else {
-                    Style::Normal
-                })
-                .metadata(i);
-            if style.tabular_numerals {
-                attrs = attrs.font_features(crate::text::metrics::tabular_features());
-            }
-            if style.letter_spacing() != 0.0 {
-                // cosmic-text's LetterSpacing adds to the em-normalized
-                // advance (shape.rs divides advances by upem before
-                // adding, then layout multiplies by font size) — so it
-                // is in EM units, not px. Our API is CSS-like px.
-                attrs = attrs.letter_spacing(style.letter_spacing() / size);
-            }
-            (*text, attrs)
-        });
-        let alignment = match anchor {
-            TextAnchor::Start => None,
-            TextAnchor::Middle => Some(cosmic_text::Align::Center),
-            TextAnchor::End => Some(cosmic_text::Align::End),
-        };
-        buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, alignment);
+        let primary_family =
+            set_rich_text(&mut buffer, runs, size, self.default_family(), anchor).to_owned();
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         // Walk runs in source order, emit per-glyph entries, ensure
@@ -1556,6 +1513,60 @@ fn bundled_font_system() -> FontSystem {
         db.load_font_data(bytes.to_vec());
     }
     FontSystem::new_with_locale_and_db("en-US".to_string(), db)
+}
+
+/// Use identical per-span font selection and shaping for layout and painting.
+pub(super) fn set_rich_text<'a, T: AsRef<str>>(
+    buffer: &mut Buffer,
+    runs: &[(T, RunStyle)],
+    size: f32,
+    default_family: &'a str,
+    anchor: TextAnchor,
+) -> &'a str {
+    let primary_family = runs
+        .iter()
+        .find(|(_, style)| !style.mono)
+        .map(|(_, style)| style.family.family_name())
+        .unwrap_or(default_family);
+    let default_attrs = Attrs::new().family(Family::Name(primary_family));
+    // Mono runs resolve to `style.mono_family` (themed via
+    // `Theme::mono_font_family`, default `JetBrainsMono`), so
+    // proportional + code runs in the same paragraph land on
+    // different fontdb faces.
+    let spans = runs.iter().enumerate().map(|(i, (text, style))| {
+        let family = if style.mono {
+            style.mono_family.family_name()
+        } else {
+            style.family.family_name()
+        };
+        let mut attrs = Attrs::new()
+            .family(Family::Name(family))
+            .weight(cosmic_weight(style.weight))
+            .style(if style.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            })
+            .metadata(i);
+        if style.tabular_numerals {
+            attrs = attrs.font_features(crate::text::metrics::tabular_features());
+        }
+        if style.letter_spacing() != 0.0 {
+            // cosmic-text's LetterSpacing adds to the em-normalized
+            // advance (shape.rs divides advances by upem before
+            // adding, then layout multiplies by font size) — so it
+            // is in EM units, not px. Our API is CSS-like px.
+            attrs = attrs.letter_spacing(style.letter_spacing() / size);
+        }
+        (text.as_ref(), attrs)
+    });
+    let alignment = match anchor {
+        TextAnchor::Start => None,
+        TextAnchor::Middle => Some(cosmic_text::Align::Center),
+        TextAnchor::End => Some(cosmic_text::Align::End),
+    };
+    buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, alignment);
+    primary_family
 }
 
 fn cosmic_weight(weight: FontWeight) -> Weight {
