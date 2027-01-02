@@ -4572,23 +4572,13 @@ pub(crate) fn clamp_h(c: &El, mut h: f32) -> f32 {
     h.max(0.0)
 }
 
-/// Approximate intrinsic measurement for `Kind::Inlines` paragraphs.
-///
-/// The paragraph paints through cosmic-text's rich-text shaping (which
-/// resolves bold/italic/mono runs against fontdb), but layout needs a
-/// width and height *before* we get to the renderer. We concatenate
-/// the runs' text into one string and call `text_metrics::layout_text`
-/// at the dominant font size — same approximation the lint pass uses
-/// for single-style text. Bold/italic widths are slightly different
-/// from regular; for body-text paragraphs that difference is well
-/// under one wrap-line and we accept it. If a fixture wraps within
-/// 1-2 characters of a boundary the rendered glyphs may straddle the
-/// laid-out rect by a fraction of a glyph.
+/// Measure styled paragraphs with the same runs used to paint them. Even a
+/// single monospace span can move the last word onto another line.
 fn inline_paragraph_intrinsic(node: &El, available_width: Option<f32>) -> (f32, f32) {
     if node.children.iter().any(|c| matches!(c.kind, Kind::Math)) {
         return inline_mixed_intrinsic(node, available_width);
     }
-    let concat = concat_inline_text(&node.children);
+    let runs = crate::paint::draw_ops::collect_inline_runs(node, 1.0);
     let size = inline_paragraph_size(node);
     let line_height = inline_paragraph_line_height(node);
     let inset = node.content_inset();
@@ -4602,29 +4592,21 @@ fn inline_paragraph_intrinsic(node: &El, available_width: Option<f32>) -> (f32, 
             })
             .map(|w| (w - inset.left - inset.right).max(1.0)),
     };
-    let layout = text_metrics::layout_text_with_line_height_and_family(
-        &concat,
+    let layout = text_metrics::layout_runs(
+        &runs,
         size,
         line_height,
         node.font_family,
-        FontWeight::Regular,
-        false,
-        false,
-        0.0,
         node.text_wrap,
         content_available,
     );
     let w = match (content_available, node.width) {
         (Some(available), Size::Hug | Size::Aspect(_)) => {
-            let unwrapped = text_metrics::layout_text_with_line_height_and_family(
-                &concat,
+            let unwrapped = text_metrics::layout_runs(
+                &runs,
                 size,
                 line_height,
                 node.font_family,
-                FontWeight::Regular,
-                false,
-                false,
-                0.0,
                 TextWrap::NoWrap,
                 None,
             );
@@ -4748,28 +4730,6 @@ fn inline_child_metrics(child: &El) -> (f32, f32, f32) {
         }
         _ => (0.0, 0.0, 0.0),
     }
-}
-
-/// Walk an Inlines paragraph's children and produce the source-order
-/// concatenation that draw_ops will hand to the atlas. `Kind::Text`
-/// contributes its `text` field; `Kind::HardBreak` contributes a
-/// newline; anything else contributes nothing (an unsupported child
-/// kind inside Inlines is a programmer error elsewhere — measurement
-/// silently ignores it).
-fn concat_inline_text(children: &[El]) -> String {
-    let mut s = String::new();
-    for c in children {
-        match c.kind {
-            Kind::Text => {
-                if let Some(t) = &c.text {
-                    s.push_str(t);
-                }
-            }
-            Kind::HardBreak => s.push('\n'),
-            _ => {}
-        }
-    }
-    s
 }
 
 /// Pick the font size that drives the paragraph's measurement. We use

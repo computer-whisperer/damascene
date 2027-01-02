@@ -1106,21 +1106,16 @@ fn push_node(
             }
         }
         let runs = collect_inline_runs(n, opacity);
-        let concat: String = runs.iter().map(|(t, _)| t.as_str()).collect();
         let anchor = match n.text_align {
             TextAlign::Start => TextAnchor::Start,
             TextAlign::Center => TextAnchor::Middle,
             TextAlign::End => TextAnchor::End,
         };
-        let layout = text_metrics::layout_text_with_line_height_and_family(
-            &concat,
+        let layout = text_metrics::layout_runs(
+            &runs,
             inline_size,
             inline_line_height,
             n.font_family,
-            FontWeight::Regular,
-            false,
-            false,
-            0.0,
             n.text_wrap,
             match n.text_wrap {
                 TextWrap::NoWrap => None,
@@ -2312,7 +2307,7 @@ fn thumb_is_active(n: &El, ui_state: &UiState) -> bool {
 /// `text_color`. `Kind::HardBreak` contributes a `\n` run with default
 /// styling — cosmic-text turns the newline into a line break during
 /// shaping, so style doesn't matter (no glyph is emitted).
-fn collect_inline_runs(node: &El, opacity: f32) -> Vec<(String, RunStyle)> {
+pub(crate) fn collect_inline_runs(node: &El, opacity: f32) -> Vec<(String, RunStyle)> {
     let mut runs: Vec<(String, RunStyle)> = Vec::with_capacity(node.children.len());
     for c in &node.children {
         match c.kind {
@@ -2368,8 +2363,8 @@ fn collect_inline_runs(node: &El, opacity: f32) -> Vec<(String, RunStyle)> {
     runs
 }
 
-/// Pick the dominant font size for the paragraph's approximate
-/// pre-shaping layout (used by SVG and lint). Mirrors the layout
+/// Pick the dominant font size for the paragraph's attributed
+/// layout (used by SVG and lint). Mirrors the layout
 /// pass's `inline_paragraph_size` heuristic — max across text
 /// children, falling back to the parent's own `font_size`.
 fn inline_paragraph_font_size(node: &El) -> f32 {
@@ -6835,6 +6830,64 @@ mod tests {
             !ops.iter().any(|op| op.id().contains("offscreen")),
             "fully clipped text should not reach draw ops"
         );
+    }
+
+    #[cfg(all(feature = "inter", feature = "jetbrains-mono"))]
+    #[test]
+    fn inline_code_wraps_to_the_height_used_by_the_atlas() {
+        let mut root = crate::column([crate::text_runs([
+            crate::text("How long we keep it.").bold(),
+            crate::text(" Per the retention schedule in "),
+            crate::text("docs/data-retention.md").mono(),
+            crate::text(", which this notice incorporates."),
+        ])
+        .wrap_text()
+        .width(Size::Fill(1.0))]);
+        let mut state = UiState::new();
+        let mut atlas = crate::text::atlas::GlyphAtlas::new();
+        // Warm the cache with the same words in proportional type first.
+        for (width, mono) in [(376.0, false), (376.0, true), (260.0, true), (420.0, true)] {
+            root.children[0].children[2].font_mono = mono;
+            crate::layout::layout(&mut root, &mut state, Rect::new(0.0, 0.0, width, 600.0));
+            let ops = draw_ops(&root, &state);
+            let DrawOp::AttributedText {
+                runs,
+                rect,
+                size,
+                line_height,
+                wrap,
+                anchor,
+                layout,
+                ..
+            } = ops
+                .iter()
+                .find(|op| matches!(op, DrawOp::AttributedText { .. }))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            let spans: Vec<_> = runs
+                .iter()
+                .map(|(s, style)| (s.as_str(), style.clone()))
+                .collect();
+            let shaped = atlas.shape_runs_with_line_height(
+                &spans,
+                *size,
+                *line_height,
+                *wrap,
+                *anchor,
+                Some(rect.w),
+            );
+            if width == 376.0 && mono {
+                assert_eq!(shaped.layout.lines.len(), 3, "issue #172");
+            }
+            assert_eq!(rect.h, shaped.layout.height, "width {width}");
+            assert_eq!(
+                layout.lines.len(),
+                shaped.layout.lines.len(),
+                "width {width}"
+            );
+        }
     }
 
     #[test]
